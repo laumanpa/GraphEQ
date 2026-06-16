@@ -31,21 +31,27 @@ def load_model(ckpt_path: str, device: str):
         edge_features = ["geodesic", "coherence_cc"] if use_coh else ["geodesic"]
     edge_dim = _reg.total_dim("edge_feature", edge_features)
 
-    has_aux = a.get("aux_weight", 0.0) > 0 or any(
-        t.get("name") == "p_onset_mse"
-        for t in a.get("loss_terms", []))
+    # Prefer saved heads list; fall back to legacy boolean flags.
+    heads = a.get("heads", None)
+    if heads is None:
+        has_aux = a.get("aux_weight", 0.0) > 0 or any(
+            t.get("name") == "p_onset_mse" for t in a.get("loss_terms", []))
+        heads = [{"name": "classify"}]
+        if has_aux:
+            heads.append({"name": "p_onset"})
+        if a.get("use_mag", False):
+            heads.append({"name": "magnitude"})
 
     model = SeismoGNN(
         emb_dim=a.get("emb_dim", 64),
         n_layers=a.get("layers", 3),
         edge_dim=edge_dim,
-        aux_head=has_aux,
+        heads=heads,
         encoder=a.get("encoder", "wave"),
         use_wst=a.get("use_wst", False),
         wst_sampling_rate=a.get("wst_sampling_rate", 40.0),
         wst_n_samples=T_ck,
         wst_dim=a.get("wst_dim", 32),
-        use_mag=a.get("use_mag", False),
     ).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
@@ -75,7 +81,10 @@ def predict(model, graphs, device: str, batch_size: int = 32):
         for k in ("x", "edge_index", "edge_attr", "y", "node_p",
                   "node_mask", "node_amp", "mag", "mag_mask", "batch"):
             b[k] = b[k].to(device)
-        logits, _, mag_pred_b, mag_logvar_b = model(b)
+        out = model(b)
+        logits = out["logits"]
+        mag_pred_b = out.get("mag_pred")
+        mag_logvar_b = out.get("mag_logvar")
         prob = torch.softmax(logits, dim=-1)
         pe = 1.0 - prob[:, noise_idx]
         pred = logits.argmax(-1)

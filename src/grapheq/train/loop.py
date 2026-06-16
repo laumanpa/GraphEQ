@@ -53,13 +53,7 @@ def run_epoch(model, loader, optimizer, device: str,
                   "node_mask", "node_amp", "mag", "mag_mask", "batch"):
             b[k] = b[k].to(device)
 
-        logits, node_onset, mag_pred, mag_logvar = model(b)
-        outputs = {
-            "logits": logits,
-            "node_onset": node_onset,
-            "mag_pred": mag_pred,
-            "mag_logvar": mag_logvar,
-        }
+        outputs = model(b)
 
         loss = torch.tensor(0.0, device=device)
         for spec in loss_spec:
@@ -72,6 +66,9 @@ def run_epoch(model, loader, optimizer, device: str,
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+
+        logits = outputs["logits"]
+        mag_pred = outputs.get("mag_pred")
 
         bs = b["num_graphs"]
         tot_loss += float(loss.detach()) * bs

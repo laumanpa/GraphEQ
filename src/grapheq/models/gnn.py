@@ -1,33 +1,15 @@
 """GNN message-passing layers and the main SeismoGNN model."""
 from __future__ import annotations
 
+from typing import Dict, List, Optional, Union
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from .encoders import ScatteringEncoder, mlp  # importing this module registers "wave"
+from ._scatter import scatter_mean, scatter_max
 from ..data.schema import CLASSES
 from .. import registry as _reg
-
-
-# ---------------------------------------------------------------------------
-# Scatter aggregation helpers (no torch_geometric dependency)
-# ---------------------------------------------------------------------------
-
-def scatter_mean(src: torch.Tensor, index: torch.Tensor, dim_size: int) -> torch.Tensor:
-    out = src.new_zeros((dim_size, src.size(1)))
-    out.index_add_(0, index, src)
-    cnt = src.new_zeros((dim_size, 1))
-    cnt.index_add_(0, index, torch.ones((src.size(0), 1), device=src.device,
-                                        dtype=src.dtype))
-    return out / cnt.clamp(min=1.0)
-
-
-def scatter_max(src: torch.Tensor, index: torch.Tensor, dim_size: int) -> torch.Tensor:
-    out = src.new_full((dim_size, src.size(1)), float("-inf"))
-    idx = index.unsqueeze(1).expand_as(src)
-    out = out.scatter_reduce(0, idx, src, reduce="amax", include_self=True)
-    return torch.where(torch.isinf(out), torch.zeros_like(out), out)
 
 
 # ---------------------------------------------------------------------------
@@ -54,52 +36,87 @@ class EdgeMessagePassing(nn.Module):
 # Full model
 # ---------------------------------------------------------------------------
 
+def _normalise_head_specs(heads) -> List[dict]:
+    """Accept list of strings or list of dicts; always return list of dicts."""
+    out = []
+    for h in heads:
+        if isinstance(h, str):
+            out.append({"name": h})
+        else:
+            out.append(dict(h))
+    return out
+
+
 class SeismoGNN(nn.Module):
     """Multi-station seismic event detector and classifier.
 
-    Heads:
-      1. Graph-level classification (5 classes). Detection = 1 - P(NOISE).
-      2. (optional) Node-level P-onset regression (aux_head).
-      3. (optional) Per-node magnitude with heteroscedastic uncertainty.
+    Heads are composable and fully configurable via the registry.
 
     Parameters
     ----------
+    heads
+        List of head specs, each a dict with at least ``"name"`` (registered
+        head name) and optional kwargs forwarded to the head constructor.
+        Accepts plain strings as shorthand for ``{"name": str}``.
+
+        Example::
+
+            heads=[
+                {"name": "classify"},
+                {"name": "p_onset"},
+                {"name": "magnitude"},
+            ]
+
+        If None, defaults to ``[classify, p_onset]``.
+
     encoder
-        Name of a registered encoder (see ``grapheq.registry``).  Default
-        ``"wave"`` uses the strided 1-D CNN.  Custom encoders can be added::
+        Name of a registered encoder.  Default ``"wave"`` (1-D strided CNN).
 
-            from grapheq.registry import register
-            import torch.nn as nn
+    Backward-compat kwargs
+    ----------------------
+    ``aux_head`` and ``use_mag`` are still accepted and converted to the
+    equivalent heads list entry.  Prefer ``heads`` for new code.
 
-            @register("encoder", "my_encoder")
-            class MyEncoder(nn.Module):
-                def __init__(self, emb_dim, **kwargs): ...
-                @property
-                def out_dim(self): return self._out_dim
-                @property
-                def feat_dim(self): return 0  # no intermediate features
-                def forward(self, x): return h, None
+    Forward output
+    --------------
+    Returns a dict of named predictions.  Built-in keys:
+
+    * ``"logits"``      — (B, n_classes) always present
+    * ``"node_onset"``  — (N,) or None   from ``p_onset`` head
+    * ``"mag_pred"``    — (B,) or None   from ``magnitude`` head
+    * ``"mag_logvar"``  — (B,) or None   from ``magnitude`` head
+
+    Custom heads add their own keys to this dict.
     """
 
     def __init__(self, emb_dim: int = 64, edge_dim: int = 3, n_layers: int = 3,
-                 n_classes: int = len(CLASSES), aux_head: bool = True,
+                 n_classes: int = len(CLASSES),
+                 heads: Optional[List[Union[str, dict]]] = None,
                  encoder: str = "wave", encoder_kwargs: dict = None,
                  use_wst: bool = False, wst_sampling_rate: float = 40.0,
                  wst_n_samples: int = 3600, wst_dim: int = 32,
-                 use_mag: bool = False):
+                 # deprecated — converted to heads list entries
+                 aux_head: Optional[bool] = None,
+                 use_mag: Optional[bool] = None):
         super().__init__()
 
+        # Backward compat: convert flags to heads list
+        if heads is None:
+            heads = [{"name": "classify"}]
+            if aux_head is None or aux_head:   # default: p_onset on
+                heads.append({"name": "p_onset"})
+            if use_mag:
+                heads.append({"name": "magnitude"})
+
+        self._head_specs = _normalise_head_specs(heads)
+
+        # Encoder
         EncoderCls = _reg.lookup("encoder", encoder)
         self.encoder = EncoderCls(emb_dim=emb_dim, **(encoder_kwargs or {}))
         enc_out = self.encoder.out_dim
         enc_feat = getattr(self.encoder, "feat_dim", 0)
 
-        # Disable heads that need intermediate features if the encoder doesn't
-        # provide them.
-        if enc_feat == 0:
-            aux_head = False
-            use_mag = False
-
+        # Optional WST parallel path
         self.use_wst = use_wst
         if use_wst:
             self.wst = ScatteringEncoder(
@@ -113,54 +130,38 @@ class SeismoGNN(nn.Module):
                 nn.ReLU(),
             )
 
+        # Message-passing layers
         self.mp = nn.ModuleList(
             [EdgeMessagePassing(enc_out, edge_dim) for _ in range(n_layers)])
-        self.graph_head = mlp([2 * enc_out, enc_out, n_classes])
 
-        self.aux_head = aux_head
-        if aux_head:
-            self.node_head = mlp([enc_feat + enc_out, enc_out, 1])
+        # Instantiate all registered heads
+        self.head_modules = nn.ModuleList()
+        for spec in self._head_specs:
+            HeadCls = _reg.lookup("head", spec["name"])
+            kwargs = {k: v for k, v in spec.items() if k != "name"}
+            self.head_modules.append(
+                HeadCls(enc_out_dim=enc_out, enc_feat_dim=enc_feat,
+                        n_classes=n_classes, **kwargs))
 
-        self.use_mag = use_mag
-        if use_mag:
-            self.mag_head = mlp([enc_feat + enc_out + 2, enc_out, 2])
+        # Convenience attributes used by evaluate/metrics.py
+        self.use_mag = any(s["name"] == "magnitude" for s in self._head_specs)
 
-    def forward(self, b: dict):
-        h, f = self.encoder(b["x"])           # (N, D), (N, F, T') or None
+    def forward(self, b: dict) -> Dict[str, Optional[torch.Tensor]]:
+        h, f = self.encoder(b["x"])          # (N, D), (N, F, T') or None
 
         if self.use_wst:
-            h_wst = self.wst(b["x"])          # (N, wst_dim)
+            h_wst = self.wst(b["x"])
             h = self.fuse(torch.cat([h, h_wst], dim=-1))
 
         for layer in self.mp:
             h = layer(h, b["edge_index"], b["edge_attr"])
 
+        # Shared graph-level readout (mean + max) used by graph-level heads
         g_mean = scatter_mean(h, b["batch"], b["num_graphs"])
         g_max = scatter_max(h, b["batch"], b["num_graphs"])
-        logits = self.graph_head(torch.cat([g_mean, g_max], dim=-1))
+        g_graph = torch.cat([g_mean, g_max], dim=-1)
 
-        node_onset = None
-        if self.aux_head and f is not None:
-            ft = f.mean(-1)
-            node_onset = torch.sigmoid(
-                self.node_head(torch.cat([ft, h], dim=-1)).squeeze(-1))
-
-        mag_pred = None
-        mag_logvar = None
-        if self.use_mag and f is not None:
-            ft = f.mean(-1)
-            mag_in = torch.cat([ft, h, b["node_amp"]], dim=-1)
-            out = self.mag_head(mag_in)
-            mu_n = out[:, 0]
-            logvar_n = out[:, 1].clamp(-6.0, 4.0)
-            prec_n = torch.exp(-logvar_n)
-            num = scatter_mean(
-                (prec_n * mu_n).unsqueeze(-1), b["batch"], b["num_graphs"]
-            ).squeeze(-1)
-            den = scatter_mean(
-                prec_n.unsqueeze(-1), b["batch"], b["num_graphs"]
-            ).squeeze(-1).clamp(min=1e-8)
-            mag_pred = num / den
-            mag_logvar = -torch.log(den)
-
-        return logits, node_onset, mag_pred, mag_logvar
+        outputs: Dict[str, Optional[torch.Tensor]] = {}
+        for head in self.head_modules:
+            outputs.update(head(h, g_graph, f, b))
+        return outputs

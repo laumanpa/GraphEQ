@@ -110,8 +110,10 @@ src/grapheq/
 │   ├── coherence.py    # Registered edge feature: "coherence_cc"
 │   └── normalize.py    # Registered node normaliser: "waveform_mad"
 ├── models/
+│   ├── _scatter.py     # scatter_mean / scatter_max (shared utility)
 │   ├── encoders.py     # Registered encoder: "wave" (1-D CNN); ScatteringEncoder (WST)
-│   └── gnn.py          # EdgeMessagePassing, SeismoGNN
+│   ├── heads.py        # Registered heads: "classify", "p_onset", "magnitude"
+│   └── gnn.py          # EdgeMessagePassing, SeismoGNN (composes encoder + heads)
 ├── train/
 │   ├── losses.py       # Registered loss terms: cross_entropy, p_onset_mse, magnitude_nll
 │   └── loop.py         # run_epoch (loss_spec-driven), split_loaders, save_training_log
@@ -246,6 +248,70 @@ model:
   encoder: deep_cnn
 ```
 
+### Adding a model head
+
+Heads are composable `nn.Module`s that consume the shared node/graph embeddings and contribute named predictions to the outputs dict.  Loss functions reference those predictions by key.
+
+```python
+from grapheq.registry import register
+import torch, torch.nn as nn, torch.nn.functional as F
+
+@register("head", "depth")
+class DepthHead(nn.Module):
+    def __init__(self, enc_out_dim, enc_feat_dim, **kwargs):
+        super().__init__()
+        # g_graph is cat(mean, max) of node embeddings → 2 * enc_out_dim
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * enc_out_dim, enc_out_dim),
+            nn.ReLU(),
+            nn.Linear(enc_out_dim, 1),
+        )
+
+    def forward(self, h_node, g_graph, f, batch):
+        return {"depth_pred": self.mlp(g_graph).squeeze(-1)}  # (B,)
+```
+
+Register a matching loss term (optional):
+
+```python
+@register("loss", "depth_mse")
+def depth_mse_loss(outputs, batch):
+    pred = outputs.get("depth_pred")
+    if pred is None:
+        return torch.tensor(0.0, device=outputs["logits"].device)
+    mask = batch.get("depth_mask")
+    if mask is None or not mask.any():
+        return torch.tensor(0.0, device=pred.device)
+    return F.mse_loss(pred[mask], batch["depth_target"][mask])
+```
+
+Activate in config:
+
+```yaml
+model:
+  heads:
+    - name: classify      # always required
+    - name: p_onset       # P-arrival auxiliary supervision
+    - name: depth         # your new head
+
+training:
+  loss_terms:
+    - name: cross_entropy
+      weight: 1.0
+    - name: p_onset_mse
+      weight: 0.2
+    - name: depth_mse
+      weight: 0.5
+```
+
+**Head constructor contract:**
+- `__init__(self, enc_out_dim, enc_feat_dim, **kwargs)` — `enc_out_dim` is the node embedding size; `enc_feat_dim` is the intermediate CNN feature size (0 if unavailable — check before use)
+- `forward(self, h_node, g_graph, f, batch) -> dict`
+  - `h_node`: `(N, enc_out_dim)` node embeddings after all MP layers
+  - `g_graph`: `(B, 2*enc_out_dim)` mean+max graph readout (for graph-level heads)
+  - `f`: `(N, enc_feat_dim, T')` or `None` (intermediate CNN features)
+  - `batch`: full collated batch dict
+
 ### Adding an STF family
 
 ```python
@@ -274,7 +340,7 @@ synthesis:
 
 **Encoders** — The primary encoder is looked up by name from the registry (`model.encoder`, default `"wave"` — a 1-D strided CNN).  An optional parallel Wavelet Scattering Transform path (`model.use_wst: true`, requires `scatseisnet`) provides translation-stable multi-scale features.
 
-**Magnitude head** — When `model.use_mag: true` a per-node heteroscedastic Gaussian head estimates magnitude and uncertainty.  Per-node predictions are aggregated via inverse-variance weighting.  The log-amplitude and log-distance side-channel (`node_amp`) carries the amplitude information that per-node normalisation otherwise discards.
+**Heads** — Any number of heads can be active simultaneously, configured via `model.heads`.  Built-ins: `classify` (graph-level 5-class logits, always required), `p_onset` (node-level P-arrival fraction), `magnitude` (per-graph heteroscedastic Gaussian NLL with inverse-variance aggregation across nodes).  Each head adds named keys to the outputs dict; loss functions reference those keys by name.
 
 **Domain randomisation** — STF families are registered individually and drawn from class-specific mixtures configurable in `synthesis.stf_mix`.  Onset position is randomised within the window.  Real station noise (`synthesis.real_noise_dir`) replaces the synthetic 1/f model when provided.
 

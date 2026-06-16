@@ -18,9 +18,14 @@ model:
   emb_dim: 64
   layers: 3
   use_wst: false
-  use_mag: false
   wst_sampling_rate: 40.0
   wst_dim: 32
+  # Active heads — each entry is a registered head name (or {name: ..., <kwargs>}).
+  # Remove p_onset to disable auxiliary P-onset supervision.
+  # Add magnitude to enable magnitude estimation.
+  heads:
+    - name: classify
+    - name: p_onset
 
 # ---------------------------------------------------------------------------
 # Loss terms

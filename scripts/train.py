@@ -88,13 +88,23 @@ def main(argv=None):
     dataset_dir  = o("dataset",  "dir",              args.dataset_dir,       None)
     val_frac     = o("dataset",  "val_frac",          args.val_frac,          0.15)
     n_samples    = o("dataset",  "n_samples",         args.n_samples,         None)
-    encoder_name = o("model",    "encoder",           None,                   "wave")
-    emb_dim      = o("model",    "emb_dim",           args.emb_dim,           64)
-    layers       = o("model",    "layers",            args.layers,            3)
-    use_wst      = o("model",    "use_wst",           args.use_wst,           False)
-    use_mag      = o("model",    "use_mag",           args.use_mag,           False)
-    wst_sr       = o("model",    "wst_sampling_rate", args.wst_sampling_rate, 40.0)
-    wst_dim      = o("model",    "wst_dim",           args.wst_dim,           32)
+    encoder_name = o("model", "encoder",           None,                   "wave")
+    emb_dim      = o("model", "emb_dim",           args.emb_dim,           64)
+    layers       = o("model", "layers",            args.layers,            3)
+    use_wst      = o("model", "use_wst",           args.use_wst,           False)
+    wst_sr       = o("model", "wst_sampling_rate", args.wst_sampling_rate, 40.0)
+    wst_dim      = o("model", "wst_dim",           args.wst_dim,           32)
+
+    # Heads: new format preferred; legacy --use-mag / use_coherence as fallback.
+    head_specs = get(cfg, "model", "heads", override=None, default=None)
+    if head_specs is None:
+        use_mag = o("model", "use_mag", args.use_mag, False)
+        head_specs = [{"name": "classify"}, {"name": "p_onset"}]
+        if use_mag:
+            head_specs.append({"name": "magnitude"})
+    # Derived convenience flag (used for display and loss-term construction)
+    use_mag = any((h["name"] if isinstance(h, dict) else h) == "magnitude"
+                  for h in head_specs)
     epochs       = o("training", "epochs",            args.epochs,            30)
     batch_size   = o("training", "batch_size",        args.batch_size,        16)
     lr           = o("training", "lr",                args.lr,                1e-3)
@@ -146,9 +156,9 @@ def main(argv=None):
         cfg_tbl.add_row("emb_dim/layers",  f"{emb_dim} / {layers}")
         cfg_tbl.add_row("edge_features",   str(edge_features))
         cfg_tbl.add_row("node_normalizer", node_normalizer)
+        cfg_tbl.add_row("heads",           str([h["name"] if isinstance(h, dict) else h for h in head_specs]))
         cfg_tbl.add_row("loss_terms",      str([(t["name"], t["weight"]) for t in loss_terms]))
         cfg_tbl.add_row("wst",             str(use_wst))
-        cfg_tbl.add_row("magnitude",       str(use_mag))
         cfg_tbl.add_row("output",          out)
         console.print(Panel(cfg_tbl, title="[bold]GNN Detector — Training",
                             border_style="blue"))
@@ -158,14 +168,12 @@ def main(argv=None):
                             node_normalizer=node_normalizer)
     train_loader, val_loader = split_loaders(ds, val_frac, batch_size, seed=seed)
 
-    has_aux = any(t["name"] == "p_onset_mse" for t in loss_terms)
     model = SeismoGNN(
         emb_dim=emb_dim, n_layers=layers, edge_dim=ds.edge_dim,
-        aux_head=has_aux,
+        heads=head_specs,
         encoder=encoder_name,
         use_wst=use_wst, wst_sampling_rate=wst_sr,
         wst_n_samples=ds.T, wst_dim=wst_dim,
-        use_mag=use_mag,
     ).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
 
@@ -231,13 +239,13 @@ def main(argv=None):
                                 "T": ds.T, "args": {
                                     "encoder": encoder_name,
                                     "emb_dim": emb_dim, "layers": layers,
+                                    "heads": head_specs,
                                     "edge_features": edge_features,
                                     "node_normalizer": node_normalizer,
                                     "loss_terms": loss_terms,
                                     "use_wst": use_wst,
                                     "wst_sampling_rate": wst_sr,
                                     "wst_dim": wst_dim,
-                                    "use_mag": use_mag,
                                 },
                                 "best_epoch": best_epoch,
                                 "best_val_acc_detect": best_val}, out)

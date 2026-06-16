@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import List, Tuple
 
 import numpy as np
+from scipy.signal import correlate as _scipy_correlate
 
 from ..registry import register
 
@@ -60,7 +61,7 @@ def coherence_features(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
     if max_lag <= 0:
         return [0.0] * N_COHERENCE_FEATS
 
-    cc = np.correlate(z_i_n, z_j_n, mode="full")
+    cc = _scipy_correlate(z_i_n, z_j_n, mode="full", method="fft")
     center = T_ - 1
     cc = cc[center - max_lag: center + max_lag + 1]
     idx = int(np.argmax(np.abs(cc)))
@@ -72,7 +73,7 @@ def coherence_features(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
     for flo, fhi in bands_hz:
         zi_b = _l2(_bandpass_simple(z_i, dt, flo, fhi))
         zj_b = _l2(_bandpass_simple(z_j, dt, flo, fhi))
-        cc_b = np.correlate(zi_b, zj_b, mode="full")
+        cc_b = _scipy_correlate(zi_b, zj_b, mode="full", method="fft")
         cc_b = cc_b[center - max_lag: center + max_lag + 1]
         band_feats.append(float(np.clip(np.abs(cc_b).max(), 0.0, 1.0)))
 

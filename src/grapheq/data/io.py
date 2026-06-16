@@ -1,11 +1,13 @@
 """Dataset I/O: build_graph, SeismoGraphDataset, collate, and evaluation loading."""
 from __future__ import annotations
 
+import concurrent.futures
 import glob
+import hashlib
 import json
 import math
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -35,6 +37,60 @@ except ImportError:
 # Default edge feature list (no coherence).  Users add "coherence_cc" to enable.
 DEFAULT_EDGE_FEATURES = ["geodesic"]
 DEFAULT_NODE_NORMALIZER = "waveform_mad"
+
+# ---------------------------------------------------------------------------
+# Graph disk cache
+# ---------------------------------------------------------------------------
+
+_CACHE_DIR_NAME = ".graph_cache"
+
+
+def _cache_key(edge_features: List[str], node_normalizer: str,
+               T: int, mtime_ns: int) -> str:
+    s = "|".join(sorted(edge_features)) + f":{node_normalizer}:{T}:{mtime_ns}"
+    return hashlib.md5(s.encode()).hexdigest()[:12]
+
+
+def _load_graph_cache(cache_dir: Optional[str], eid: str,
+                      edge_features: List[str], node_normalizer: str,
+                      T: int, mtime_ns: int):
+    if cache_dir is None:
+        return None
+    key = _cache_key(edge_features, node_normalizer, T, mtime_ns)
+    path = os.path.join(cache_dir, f"{eid}_{key}.pt")
+    if os.path.exists(path):
+        try:
+            return torch.load(path, weights_only=False)
+        except Exception:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return None
+
+
+def _save_graph_cache(g, cache_dir: Optional[str], eid: str,
+                      edge_features: List[str], node_normalizer: str,
+                      T: int, mtime_ns: int) -> None:
+    if cache_dir is None or g is None:
+        return
+    key = _cache_key(edge_features, node_normalizer, T, mtime_ns)
+    path = os.path.join(cache_dir, f"{eid}_{key}.pt")
+    torch.save(g, path)
+
+
+def _build_one_cached(args: Tuple) -> Optional["Graph"]:
+    """Build (or load from cache) a single graph. Safe for ProcessPoolExecutor."""
+    npz_path, label, T, edge_features, node_normalizer, cache_dir = args
+    eid = _eid_from_path(npz_path)
+    mtime_ns = os.stat(npz_path).st_mtime_ns
+    g = _load_graph_cache(cache_dir, eid, edge_features, node_normalizer, T, mtime_ns)
+    if g is not None:
+        return g
+    g = build_graph(npz_path, label, T,
+                    edge_features=edge_features, node_normalizer=node_normalizer)
+    _save_graph_cache(g, cache_dir, eid, edge_features, node_normalizer, T, mtime_ns)
+    return g
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +214,8 @@ class SeismoGraphDataset(torch.utils.data.Dataset):
     def __init__(self, dataset_dir: str, T: Optional[int] = None,
                  edge_features: Optional[List[str]] = None,
                  node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+                 cache: bool = True,
+                 num_workers: int = 0,
                  # backward compat
                  use_coherence: bool = False):
         self.dir = dataset_dir
@@ -197,8 +255,23 @@ class SeismoGraphDataset(torch.utils.data.Dataset):
             console.print(f"[green]Window length:[/green] T={self.T} samples  "
                           f"edge_features={self.edge_features}  edge_dim={self.edge_dim}")
 
+        # Setup disk cache directory
+        cache_dir = os.path.join(dataset_dir, _CACHE_DIR_NAME) if cache else None
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+
+        # Separate catalog misses from valid events before launching workers
+        valid_tasks: List[Tuple] = []
         self.graphs: List[Graph] = []
         skipped = 0
+        for p in self.paths:
+            lab = self.catalog.get(_eid_from_path(p))
+            if lab is None:
+                skipped += 1
+            else:
+                valid_tasks.append(
+                    (p, lab, self.T, self.edge_features, self.node_normalizer, cache_dir))
+
         if _RICH:
             prog = Progress(
                 SpinnerColumn(),
@@ -216,35 +289,49 @@ class SeismoGraphDataset(torch.utils.data.Dataset):
                     "[bold cyan]Building graphs...",
                     total=len(self.paths), ok=0, skip=0,
                 )
-                for p in self.paths:
-                    eid = _eid_from_path(p)
-                    lab = self.catalog.get(eid)
-                    if lab is None:
-                        skipped += 1
-                    else:
-                        g = build_graph(p, lab, self.T,
-                                        edge_features=self.edge_features,
-                                        node_normalizer=self.node_normalizer)
+                if skipped:
+                    prog.update(task, advance=skipped, ok=0, skip=skipped)
+                if num_workers > 0:
+                    with concurrent.futures.ProcessPoolExecutor(
+                            max_workers=num_workers) as pool:
+                        futures = [pool.submit(_build_one_cached, t)
+                                   for t in valid_tasks]
+                        for fut in concurrent.futures.as_completed(futures):
+                            try:
+                                g = fut.result()
+                            except Exception:
+                                g = None
+                            if g is None:
+                                skipped += 1
+                            else:
+                                self.graphs.append(g)
+                            prog.update(task, advance=1,
+                                        ok=len(self.graphs), skip=skipped)
+                else:
+                    for t in valid_tasks:
+                        g = _build_one_cached(t)
                         if g is None:
                             skipped += 1
                         else:
                             self.graphs.append(g)
-                    prog.update(task, advance=1,
-                                ok=len(self.graphs), skip=skipped)
+                        prog.update(task, advance=1,
+                                    ok=len(self.graphs), skip=skipped)
         else:
-            for p in self.paths:
-                eid = _eid_from_path(p)
-                lab = self.catalog.get(eid)
-                if lab is None:
-                    skipped += 1
-                    continue
-                g = build_graph(p, lab, self.T,
-                                edge_features=self.edge_features,
-                                node_normalizer=self.node_normalizer)
-                if g is None:
-                    skipped += 1
-                    continue
-                self.graphs.append(g)
+            if num_workers > 0:
+                with concurrent.futures.ProcessPoolExecutor(
+                        max_workers=num_workers) as pool:
+                    for g in pool.map(_build_one_cached, valid_tasks):
+                        if g is None:
+                            skipped += 1
+                        else:
+                            self.graphs.append(g)
+            else:
+                for t in valid_tasks:
+                    g = _build_one_cached(t)
+                    if g is None:
+                        skipped += 1
+                    else:
+                        self.graphs.append(g)
 
         if not self.graphs:
             raise SystemExit("No valid graphs built.")
@@ -338,12 +425,17 @@ def collate_graphs(batch: List[Graph]) -> dict:
 def load_graphs_with_meta(dataset_dir: str, T: int,
                            edge_features: Optional[List[str]] = None,
                            node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+                           cache: bool = True,
                            # backward compat
                            use_coherence: bool = False):
     """Load all graphs with per-event metadata for evaluation scripts."""
     if edge_features is None:
         edge_features = (["geodesic", "coherence_cc"] if use_coherence
                          else DEFAULT_EDGE_FEATURES)
+
+    cache_dir = os.path.join(dataset_dir, _CACHE_DIR_NAME) if cache else None
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
 
     cat_path = os.path.join(dataset_dir, "catalog.jsonl")
     catalog: Dict[str, dict] = {}
@@ -359,8 +451,8 @@ def load_graphs_with_meta(dataset_dir: str, T: int,
         lab = catalog.get(_eid_from_path(p))
         if lab is None:
             continue
-        g = build_graph(p, lab, T, edge_features=edge_features,
-                        node_normalizer=node_normalizer)
+        g = _build_one_cached(
+            (p, lab, T, edge_features, node_normalizer, cache_dir))
         if g is None:
             continue
         stf = lab.get("stf", {}) or {}

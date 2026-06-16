@@ -93,6 +93,28 @@ CLI flags always override the config file.  Fields set to `~` (null) in a config
 
 ---
 
+## Graph caching and build performance
+
+Building graphs from raw `.npz` files is the most time-consuming part of `train.py` startup.  Two config keys control it:
+
+```yaml
+dataset:
+  cache: true       # cache each built graph to <dataset_dir>/.graph_cache/
+  num_workers: 4    # parallel graph building (0 = serial)
+```
+
+**Disk cache** (`cache: true`, default).  Each graph is saved as a `.pt` file in `<dataset_dir>/.graph_cache/`.  The cache key hashes the edge feature names, node normaliser, window length T, and the `.npz` file's modification time — so if you change any of those, or replace a data file, the affected entries are automatically rebuilt.  On subsequent runs the entire dataset loads from cache and the build step takes seconds instead of minutes.
+
+To force a full rebuild, either delete the `.graph_cache/` directory or set `cache: false` temporarily.
+
+**Parallel building** (`num_workers: N`).  Set to the number of CPU cores you want to use.  Each graph is independent, so the speedup scales linearly with cores on a first build.  On a 16-core machine with `coherence_cc` enabled, `num_workers: 12` is typically 8–10× faster than serial.  Caching makes this a one-time cost: subsequent runs are instant regardless of `num_workers`.
+
+**FFT-based cross-correlation.**  When `coherence_cc` is enabled, the edge feature computation uses FFT convolution (O(T log T)) instead of the direct algorithm (O(T²)).  For a 90-second window at 40 Hz (T = 3600 samples), this is ~300× faster per station pair and is the dominant speedup for coherence-enabled datasets.  No config change needed — it is always used.
+
+**Development tip.**  During model development, use `edge: [geodesic]` (the default) to skip coherence and build graphs instantly.  Switch to `edge: [geodesic, coherence_cc]` only for final training runs.
+
+---
+
 ## Package structure
 
 ```

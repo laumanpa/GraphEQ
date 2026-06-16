@@ -88,6 +88,8 @@ def main(argv=None):
     dataset_dir  = o("dataset",  "dir",              args.dataset_dir,       None)
     val_frac     = o("dataset",  "val_frac",          args.val_frac,          0.15)
     n_samples    = o("dataset",  "n_samples",         args.n_samples,         None)
+    ds_cache     = get(cfg, "dataset", "cache",       override=None, default=True)
+    num_workers  = get(cfg, "dataset", "num_workers", override=None, default=0)
     encoder_name = o("model", "encoder",           None,                   "wave")
     emb_dim      = o("model", "emb_dim",           args.emb_dim,           64)
     layers       = o("model", "layers",            args.layers,            3)
@@ -165,7 +167,9 @@ def main(argv=None):
 
     ds = SeismoGraphDataset(dataset_dir, T=n_samples,
                             edge_features=edge_features,
-                            node_normalizer=node_normalizer)
+                            node_normalizer=node_normalizer,
+                            cache=ds_cache,
+                            num_workers=num_workers)
     train_loader, val_loader = split_loaders(ds, val_frac, batch_size, seed=seed)
 
     model = SeismoGNN(

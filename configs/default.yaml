@@ -2,6 +2,8 @@ dataset:
   dir: ./dataset
   val_frac: 0.15
   n_samples: ~            # null = infer from data
+  cache: true             # cache built graphs to <dataset_dir>/.graph_cache/
+  num_workers: 0          # >0 enables parallel graph building (ProcessPoolExecutor)
 
 # ---------------------------------------------------------------------------
 # Feature configuration

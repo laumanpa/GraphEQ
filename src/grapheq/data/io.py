@@ -11,9 +11,13 @@ import numpy as np
 import torch
 import torch.utils.data
 
-from .schema import Graph, CLASSES, CLASS_TO_IDX, geodesic_dist_az
-from ..features.coherence import coherence_features, N_COHERENCE_FEATS
-from ..features.normalize import group_by_station, fix_length, normalize_node
+from .schema import Graph, CLASSES, CLASS_TO_IDX
+from .. import registry as _reg
+# Importing features triggers all built-in edge/node registrations
+from ..features import geometry as _  # noqa: F401
+from ..features import coherence as _  # noqa: F401
+from ..features import normalize as _  # noqa: F401
+from ..features.normalize import group_by_station, fix_length
 
 try:
     from rich.console import Console
@@ -28,14 +32,35 @@ except ImportError:
     _RICH = False
     console = None  # type: ignore
 
+# Default edge feature list (no coherence).  Users add "coherence_cc" to enable.
+DEFAULT_EDGE_FEATURES = ["geodesic"]
+DEFAULT_NODE_NORMALIZER = "waveform_mad"
+
 
 # ---------------------------------------------------------------------------
 # Graph construction
 # ---------------------------------------------------------------------------
 
 def build_graph(npz_path: str, label: dict, T: int,
+                edge_features: Optional[List[str]] = None,
+                node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+                # backward compat
                 use_coherence: bool = False) -> Optional[Graph]:
-    """Load one event .npz + catalog label and return a Graph or None."""
+    """Load one event .npz + catalog label and return a Graph or None.
+
+    Parameters
+    ----------
+    edge_features
+        Ordered list of registered edge-feature names.  Each contributes
+        ``registry.dim_of("edge_feature", name)`` floats to every edge.
+        If None, falls back to ``use_coherence`` for backward compatibility.
+    node_normalizer
+        Name of the registered node normaliser (default: ``"waveform_mad"``).
+    """
+    if edge_features is None:
+        edge_features = (["geodesic", "coherence_cc"] if use_coherence
+                         else DEFAULT_EDGE_FEATURES)
+
     z = np.load(npz_path, allow_pickle=True)
     data = z["data"].astype(np.float32)
     codes = [str(c) for c in z["channel_codes"]]
@@ -47,36 +72,32 @@ def build_graph(npz_path: str, label: dict, T: int,
     if len(stas) < 2:
         return None
 
-    # Random node permutation: prevents the network from learning implicit
-    # station identity via node position.  In synthetic data stations are
-    # named S00..Snn alphabetically; real data would have a stable sort order.
     rng_local = np.random.default_rng(
         abs(hash(label.get("event_id", ""))) % (2**32))
     rng_local.shuffle(stas)
+
+    norm_fn = _reg.lookup("node_normalizer", node_normalizer)
 
     xs_norm, xs_raw, sigmas = [], [], []
     for s in stas:
         xn = fix_length(by_sta[s], T)
         xs_raw.append(xn.astype(np.float32))
-        x_n, sig = normalize_node(xn, return_sigma=True)
+        x_n, sig = norm_fn(xn, stations_meta.get(s, {}))
         xs_norm.append(x_n)
         sigmas.append(sig)
     x = torch.from_numpy(np.stack(xs_norm, axis=0)).float()  # (N, 3, T)
 
-    # Edges: fully connected without self-loops.
-    # Geometry features (3) + optional coherence features (4).
-    coords = [(stations_meta[s]["lat"], stations_meta[s]["lon"]) for s in stas]
+    # Build edges: fully connected without self-loops.
+    edge_fns = [_reg.lookup("edge_feature", name) for name in edge_features]
     src, dst, eattr = [], [], []
-    dist_scale = 50000.0
     for i in range(len(stas)):
         for j in range(len(stas)):
             if i == j:
                 continue
-            d, az = geodesic_dist_az(coords[i][0], coords[i][1],
-                                     coords[j][0], coords[j][1])
-            feats = [d / dist_scale, math.sin(az), math.cos(az)]
-            if use_coherence:
-                feats += coherence_features(xs_raw[i], xs_raw[j], dt)
+            feats: List[float] = []
+            for fn in edge_fns:
+                feats += fn(xs_raw[i], xs_raw[j], dt,
+                            stations_meta[stas[i]], stations_meta[stas[j]])
             src.append(i)
             dst.append(j)
             eattr.append(feats)
@@ -99,11 +120,7 @@ def build_graph(npz_path: str, label: dict, T: int,
                 node_p[k] = frac
                 node_mask[k] = True
 
-    # Magnitude side-channel per node: (log10(sigma), log10(dist_m + eps)).
-    # Both amplitude and distance are multi-scale, and magnitude is
-    # logarithmic by definition, so log10 is the natural representation.
-    # dist_m can be missing for NOISE or real data — fill with median over
-    # valid stations, or 50 km as a last resort.
+    # Magnitude side-channel: (log10(sigma), log10(dist_m)) per node.
     dists = []
     for s in stas:
         d = phases.get(s, {}).get("dist_m", None)
@@ -139,9 +156,18 @@ def _eid_from_path(p: str) -> str:
 
 class SeismoGraphDataset(torch.utils.data.Dataset):
     def __init__(self, dataset_dir: str, T: Optional[int] = None,
+                 edge_features: Optional[List[str]] = None,
+                 node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+                 # backward compat
                  use_coherence: bool = False):
         self.dir = dataset_dir
-        self.use_coherence = use_coherence
+
+        if edge_features is None:
+            edge_features = (["geodesic", "coherence_cc"] if use_coherence
+                             else DEFAULT_EDGE_FEATURES)
+        self.edge_features = edge_features
+        self.node_normalizer = node_normalizer
+        self.edge_dim = _reg.total_dim("edge_feature", edge_features)
 
         self.catalog: Dict[str, dict] = {}
         cat_path = os.path.join(dataset_dir, "catalog.jsonl")
@@ -168,7 +194,8 @@ class SeismoGraphDataset(torch.utils.data.Dataset):
                 T = self._infer_T()
         self.T = T
         if _RICH:
-            console.print(f"[green]Window length:[/green] T={self.T} samples")
+            console.print(f"[green]Window length:[/green] T={self.T} samples  "
+                          f"edge_features={self.edge_features}  edge_dim={self.edge_dim}")
 
         self.graphs: List[Graph] = []
         skipped = 0
@@ -196,7 +223,8 @@ class SeismoGraphDataset(torch.utils.data.Dataset):
                         skipped += 1
                     else:
                         g = build_graph(p, lab, self.T,
-                                        use_coherence=self.use_coherence)
+                                        edge_features=self.edge_features,
+                                        node_normalizer=self.node_normalizer)
                         if g is None:
                             skipped += 1
                         else:
@@ -210,7 +238,9 @@ class SeismoGraphDataset(torch.utils.data.Dataset):
                 if lab is None:
                     skipped += 1
                     continue
-                g = build_graph(p, lab, self.T, use_coherence=self.use_coherence)
+                g = build_graph(p, lab, self.T,
+                                edge_features=self.edge_features,
+                                node_normalizer=self.node_normalizer)
                 if g is None:
                     skipped += 1
                     continue
@@ -306,8 +336,15 @@ def collate_graphs(batch: List[Graph]) -> dict:
 # ---------------------------------------------------------------------------
 
 def load_graphs_with_meta(dataset_dir: str, T: int,
+                           edge_features: Optional[List[str]] = None,
+                           node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+                           # backward compat
                            use_coherence: bool = False):
     """Load all graphs with per-event metadata for evaluation scripts."""
+    if edge_features is None:
+        edge_features = (["geodesic", "coherence_cc"] if use_coherence
+                         else DEFAULT_EDGE_FEATURES)
+
     cat_path = os.path.join(dataset_dir, "catalog.jsonl")
     catalog: Dict[str, dict] = {}
     with open(cat_path) as fh:
@@ -322,7 +359,8 @@ def load_graphs_with_meta(dataset_dir: str, T: int,
         lab = catalog.get(_eid_from_path(p))
         if lab is None:
             continue
-        g = build_graph(p, lab, T, use_coherence=use_coherence)
+        g = build_graph(p, lab, T, edge_features=edge_features,
+                        node_normalizer=node_normalizer)
         if g is None:
             continue
         stf = lab.get("stf", {}) or {}

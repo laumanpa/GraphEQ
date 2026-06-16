@@ -11,6 +11,7 @@ from ..data.schema import CLASSES, CLASS_TO_IDX
 from ..data.io import build_graph, collate_graphs, load_graphs_with_meta
 from ..models.gnn import SeismoGNN
 from ..features.coherence import N_COHERENCE_FEATS
+from .. import registry as _reg
 
 
 # ---------------------------------------------------------------------------
@@ -22,13 +23,24 @@ def load_model(ckpt_path: str, device: str):
     ck = torch.load(ckpt_path, map_location=device, weights_only=False)
     a = ck.get("args", {})
     T_ck = int(ck.get("T", 3600))
-    use_coh = a.get("use_coherence", False)
-    edge_dim = 3 + (N_COHERENCE_FEATS if use_coh else 0)
+
+    # Prefer the saved edge_features list; fall back to legacy use_coherence flag.
+    edge_features = a.get("edge_features", None)
+    if edge_features is None:
+        use_coh = a.get("use_coherence", False)
+        edge_features = ["geodesic", "coherence_cc"] if use_coh else ["geodesic"]
+    edge_dim = _reg.total_dim("edge_feature", edge_features)
+
+    has_aux = a.get("aux_weight", 0.0) > 0 or any(
+        t.get("name") == "p_onset_mse"
+        for t in a.get("loss_terms", []))
+
     model = SeismoGNN(
         emb_dim=a.get("emb_dim", 64),
         n_layers=a.get("layers", 3),
         edge_dim=edge_dim,
-        aux_head=(a.get("aux_weight", 0.0) > 0),
+        aux_head=has_aux,
+        encoder=a.get("encoder", "wave"),
         use_wst=a.get("use_wst", False),
         wst_sampling_rate=a.get("wst_sampling_rate", 40.0),
         wst_n_samples=T_ck,
@@ -37,7 +49,7 @@ def load_model(ckpt_path: str, device: str):
     ).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
-    return model, T_ck, ck.get("classes", CLASSES), use_coh
+    return model, T_ck, ck.get("classes", CLASSES), edge_features
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +178,8 @@ def detection_vs(metas: List[dict], true_y: np.ndarray, p_event: np.ndarray,
 
 def evaluate_one(ckpt: str, dataset_dir: str, device: str, batch_size: int,
                  target_fpr: float, name: str) -> Tuple[dict, dict]:
-    model, T, _, use_coh = load_model(ckpt, device)
-    graphs, metas = load_graphs_with_meta(dataset_dir, T, use_coherence=use_coh)
+    model, T, _, edge_features = load_model(ckpt, device)
+    graphs, metas = load_graphs_with_meta(dataset_dir, T, edge_features=edge_features)
     (true_y, pred_y, p_event,
      true_mag, pred_mag, pred_mag_sigma) = predict(model, graphs, device, batch_size)
 

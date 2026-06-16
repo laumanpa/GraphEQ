@@ -5,6 +5,8 @@ from typing import List, Tuple
 
 import numpy as np
 
+from ..registry import register
+
 N_COHERENCE_FEATS = 4  # [maxcc_z, lag_norm, coh_lf, coh_hf]
 
 
@@ -75,3 +77,14 @@ def coherence_features(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
         band_feats.append(float(np.clip(np.abs(cc_b).max(), 0.0, 1.0)))
 
     return [maxcc_z, lag_norm] + band_feats
+
+
+@register("edge_feature", "coherence_cc", dim=N_COHERENCE_FEATS)
+def coherence_cc_edge(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
+                      meta_i: dict, meta_j: dict) -> List[float]:
+    """Registered wrapper: cross-correlation coherence for an edge.
+
+    Add ``coherence_cc`` to ``features.edge`` in the config to enable.
+    Requires scipy.  Computationally expensive (O(T) per edge pair).
+    """
+    return coherence_features(arr_i, arr_j, dt)

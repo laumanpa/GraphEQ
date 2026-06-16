@@ -97,21 +97,24 @@ CLI flags always override the config file.  Fields set to `~` (null) in a config
 
 ```
 src/grapheq/
+├── registry.py         # Central plug-in registry (@register / lookup / total_dim)
 ├── _config.py          # YAML loader and CLI-override helper
 ├── data/
 │   ├── schema.py       # Graph dataclass, CLASSES, geometry helpers
 │   ├── io.py           # build_graph, SeismoGraphDataset, collate_graphs
 │   ├── synthesis.py    # Domain-randomised waveform generator (Pyrocko GF)
-│   ├── stf.py          # Source-time-function families and sampling
+│   ├── stf.py          # STF families — all registered, mix configurable in YAML
 │   └── noise.py        # RealNoisePool, noise extraction, noise generation
 ├── features/
-│   ├── coherence.py    # Inter-station coherence features (Operator Framework)
-│   └── normalize.py    # normalize_node, fix_length, group_by_station
+│   ├── geometry.py     # Registered edge feature: "geodesic"
+│   ├── coherence.py    # Registered edge feature: "coherence_cc"
+│   └── normalize.py    # Registered node normaliser: "waveform_mad"
 ├── models/
-│   ├── encoders.py     # WaveEncoder (1-D CNN), ScatteringEncoder (WST)
+│   ├── encoders.py     # Registered encoder: "wave" (1-D CNN); ScatteringEncoder (WST)
 │   └── gnn.py          # EdgeMessagePassing, SeismoGNN
 ├── train/
-│   └── loop.py         # run_epoch, split_loaders, save_training_log
+│   ├── losses.py       # Registered loss terms: cross_entropy, p_onset_mse, magnitude_nll
+│   └── loop.py         # run_epoch (loss_spec-driven), split_loaders, save_training_log
 ├── evaluate/
 │   ├── metrics.py      # Confusion matrix, PR curve, detection vs. SNR/magnitude
 │   └── plots.py        # Diagnostic figures
@@ -123,15 +126,157 @@ Scripts in `scripts/` are thin CLI wrappers that call into the package.  No busi
 
 ---
 
+## Extending the framework
+
+Every major component is registered by name and referenced from the YAML config.  Adding a new variant is two steps: write a function or class, register it, add the name to the config.
+
+### Adding an edge feature
+
+```python
+# my_features.py — import this before training
+from grapheq.registry import register
+import numpy as np
+
+@register("edge_feature", "spectral_ratio", dim=2)
+def spectral_ratio(arr_i, arr_j, dt, meta_i, meta_j):
+    """Energy ratio between LF and HF bands — 2 floats per edge."""
+    def band_energy(x, flo, fhi):
+        from scipy.signal import butter, lfilter
+        nyq = 0.5 / dt
+        b, a = butter(4, [flo / nyq, fhi / nyq], btype="band")
+        xf = lfilter(b, a, x[0])          # Z component
+        return float(np.mean(xf ** 2)) + 1e-12
+    lf_i = band_energy(arr_i, 0.5, 3.0)
+    hf_i = band_energy(arr_i, 3.0, 10.0)
+    lf_j = band_energy(arr_j, 0.5, 3.0)
+    hf_j = band_energy(arr_j, 3.0, 10.0)
+    return [float(np.log(lf_i / hf_i)), float(np.log(lf_j / hf_j))]
+```
+
+```yaml
+# configs/default.yaml
+features:
+  edge: [geodesic, coherence_cc, spectral_ratio]
+```
+
+The `dim` value must match the length of the returned list exactly — it is used to pre-compute `edge_dim` for the model MLP sizes.
+
+**Signature contract for edge features:**
+
+```python
+def fn(arr_i, arr_j, dt, meta_i, meta_j) -> List[float]
+# arr_i, arr_j : (3, T) float32 raw waveforms
+# dt           : sampling interval in seconds
+# meta_i/j     : station metadata dict (keys: lat, lon, dist_m, az_deg, …)
+```
+
+### Adding a node normaliser
+
+```python
+@register("node_normalizer", "waveform_std")
+def waveform_std(arr, meta):
+    """Plain std normalisation (less robust than MAD but faster)."""
+    sigma = max(float(arr.std()), 1e-6)
+    return (arr / sigma).astype("float32"), sigma
+```
+
+```yaml
+features:
+  node_normalizer: waveform_std
+```
+
+**Signature contract:** `(arr: (3,T) float32, meta: dict) -> (normalised_arr, sigma: float)`
+
+### Adding a loss term
+
+```python
+from grapheq.registry import register
+import torch, torch.nn.functional as F
+
+@register("loss", "focal")
+def focal_loss(outputs, batch):
+    """Focal loss — down-weights easy NOISE examples."""
+    gamma = 2.0
+    ce = F.cross_entropy(outputs["logits"], batch["y"], reduction="none")
+    return ((1 - torch.exp(-ce)) ** gamma * ce).mean()
+```
+
+```yaml
+training:
+  loss_terms:
+    - name: focal
+      weight: 1.0
+    - name: p_onset_mse
+      weight: 0.2
+    - name: magnitude_nll
+      weight: 0.5
+```
+
+**Signature contract:** `(outputs: dict, batch: dict) -> scalar Tensor`
+
+`outputs` keys: `logits`, `node_onset`, `mag_pred`, `mag_logvar` (the latter three may be `None`).
+
+### Adding a waveform encoder
+
+```python
+from grapheq.registry import register
+import torch.nn as nn
+
+@register("encoder", "deep_cnn")
+class DeepCNN(nn.Module):
+    def __init__(self, emb_dim=64, **kwargs):
+        super().__init__()
+        ...
+        self._out_dim = emb_dim
+        self._feat_dim = 128   # intermediate feature size for aux/mag heads
+                               # set to 0 to disable those heads
+
+    @property
+    def out_dim(self): return self._out_dim
+    @property
+    def feat_dim(self): return self._feat_dim
+
+    def forward(self, x):      # x: (N, 3, T)
+        ...
+        return h, f            # h: (N, out_dim), f: (N, feat_dim, T') or None
+```
+
+```yaml
+model:
+  encoder: deep_cnn
+```
+
+### Adding an STF family
+
+```python
+from grapheq.registry import register
+
+@register("stf", "brune")
+def stf_brune(gf, rng, event_class, cfg):
+    """Brune source model."""
+    fc = rng.uniform(1.0, 10.0)
+    dur = 1.0 / fc
+    return gf.TriangularSTF(duration=dur), {"stf": "brune", "fc": fc}
+```
+
+```yaml
+synthesis:
+  stf_mix:
+    VT: {brune: 0.5, yoffe: 0.3, triangular: 0.2}
+    LF: {resonator: 0.5, multimode: 0.3, brune: 0.2}
+```
+
+---
+
 ## Key design choices
 
-**Graph representation** — Each window is a fully-connected graph over stations.  Edge features encode inter-station geometry (distance, sin/cos azimuth) and optionally cross-correlation coherence (`model.use_coherence: true`).  Node features are 3-component waveforms normalised with MAD to be robust against glitches.
+**Graph representation** — Each window is a fully-connected graph over stations.  Edge features are composed from a list of registered extractors (`features.edge` in the config).  The default is `[geodesic]`; adding `coherence_cc` enables cross-correlation features.  Node features are 3-component waveforms processed by the registered node normaliser (`features.node_normalizer`, default `waveform_mad`).
 
-**Encoders** — The default encoder is a 1-D strided CNN (`WaveEncoder`).  An optional parallel path runs a fixed Wavelet Scattering Transform (`model.use_wst: true`, requires `scatseisnet`) for translation-stable multi-scale features that help with emergent LF/DLF signals.
+**Encoders** — The primary encoder is looked up by name from the registry (`model.encoder`, default `"wave"` — a 1-D strided CNN).  An optional parallel Wavelet Scattering Transform path (`model.use_wst: true`, requires `scatseisnet`) provides translation-stable multi-scale features.
 
 **Magnitude head** — When `model.use_mag: true` a per-node heteroscedastic Gaussian head estimates magnitude and uncertainty.  Per-node predictions are aggregated via inverse-variance weighting.  The log-amplitude and log-distance side-channel (`node_amp`) carries the amplitude information that per-node normalisation otherwise discards.
 
-**Domain randomisation** — Source-time functions are drawn from class-specific mixtures (triangular / Yoffe / resonator / multi-mode / multi-sub-event).  Onset position is randomised within the window.  Real station noise (`synthesis.real_noise_dir`) replaces the synthetic 1/f model when provided.
+**Domain randomisation** — STF families are registered individually and drawn from class-specific mixtures configurable in `synthesis.stf_mix`.  Onset position is randomised within the window.  Real station noise (`synthesis.real_noise_dir`) replaces the synthetic 1/f model when provided.
 
 ---
 

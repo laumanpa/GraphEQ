@@ -22,7 +22,6 @@ import torch
 from grapheq._config import load, get, resolve_device
 from grapheq.data.io import SeismoGraphDataset
 from grapheq.data.schema import CLASSES
-from grapheq.features.coherence import N_COHERENCE_FEATS
 from grapheq.models.gnn import SeismoGNN
 from grapheq.train.loop import run_epoch, save_training_log, split_loaders
 from grapheq.viz.figures import plot_history
@@ -86,26 +85,45 @@ def main(argv=None):
     def o(section, key, override, default):
         return get(cfg, section, key, override=override, default=default)
 
-    dataset_dir      = o("dataset",  "dir",              args.dataset_dir,       None)
-    val_frac         = o("dataset",  "val_frac",          args.val_frac,          0.2)
-    n_samples        = o("dataset",  "n_samples",         args.n_samples,         None)
-    emb_dim          = o("model",    "emb_dim",           args.emb_dim,           64)
-    layers           = o("model",    "layers",            args.layers,            3)
-    use_coherence    = o("model",    "use_coherence",     args.use_coherence,     False)
-    use_wst          = o("model",    "use_wst",           args.use_wst,           False)
-    use_mag          = o("model",    "use_mag",           args.use_mag,           False)
-    wst_sr           = o("model",    "wst_sampling_rate", args.wst_sampling_rate, 40.0)
-    wst_dim          = o("model",    "wst_dim",           args.wst_dim,           32)
-    epochs           = o("training", "epochs",            args.epochs,            30)
-    batch_size       = o("training", "batch_size",        args.batch_size,        16)
-    lr               = o("training", "lr",                args.lr,                1e-3)
-    aux_weight       = o("training", "aux_weight",        args.aux_weight,        0.2)
-    mag_weight       = o("training", "mag_weight",        args.mag_weight,        0.5)
-    seed             = o("training", "seed",              args.seed,              0)
-    device           = resolve_device(get(cfg, "device", override=args.device, default="auto"))
-    out              = get(cfg, "output",     override=args.out,       default="gnn_detector.pt")
-    do_plot          = get(cfg, "plot",       override=args.plot,      default=False)
-    do_plot_show     = get(cfg, "plot_show",  override=args.plot_show, default=False)
+    dataset_dir  = o("dataset",  "dir",              args.dataset_dir,       None)
+    val_frac     = o("dataset",  "val_frac",          args.val_frac,          0.15)
+    n_samples    = o("dataset",  "n_samples",         args.n_samples,         None)
+    encoder_name = o("model",    "encoder",           None,                   "wave")
+    emb_dim      = o("model",    "emb_dim",           args.emb_dim,           64)
+    layers       = o("model",    "layers",            args.layers,            3)
+    use_wst      = o("model",    "use_wst",           args.use_wst,           False)
+    use_mag      = o("model",    "use_mag",           args.use_mag,           False)
+    wst_sr       = o("model",    "wst_sampling_rate", args.wst_sampling_rate, 40.0)
+    wst_dim      = o("model",    "wst_dim",           args.wst_dim,           32)
+    epochs       = o("training", "epochs",            args.epochs,            30)
+    batch_size   = o("training", "batch_size",        args.batch_size,        16)
+    lr           = o("training", "lr",                args.lr,                1e-3)
+    seed         = o("training", "seed",              args.seed,              0)
+    device       = resolve_device(get(cfg, "device", override=args.device, default="auto"))
+    out          = get(cfg, "output",    override=args.out,       default="gnn_detector.pt")
+    do_plot      = get(cfg, "plot",      override=args.plot,      default=False)
+    do_plot_show = get(cfg, "plot_show", override=args.plot_show, default=False)
+
+    # ---- Feature config --------------------------------------------------
+    # New format: features.edge list.  Legacy fallback: model.use_coherence.
+    edge_features = get(cfg, "features", "edge", override=None, default=None)
+    if edge_features is None:
+        use_coherence = o("model", "use_coherence", args.use_coherence, False)
+        edge_features = ["geodesic", "coherence_cc"] if use_coherence else ["geodesic"]
+    node_normalizer = get(cfg, "features", "node_normalizer",
+                          override=None, default="waveform_mad")
+
+    # ---- Loss spec -------------------------------------------------------
+    # New format: training.loss_terms list.  Legacy fallback: aux/mag weights.
+    loss_terms = get(cfg, "training", "loss_terms", override=None, default=None)
+    if loss_terms is None:
+        aux_weight = o("training", "aux_weight", args.aux_weight, 0.2)
+        mag_weight = o("training", "mag_weight", args.mag_weight, 0.5)
+        loss_terms = [{"name": "cross_entropy", "weight": 1.0}]
+        if aux_weight > 0:
+            loss_terms.append({"name": "p_onset_mse", "weight": aux_weight})
+        if mag_weight > 0 and use_mag:
+            loss_terms.append({"name": "magnitude_nll", "weight": mag_weight})
 
     if dataset_dir is None:
         p.error("dataset dir is required — set dataset.dir in the config or pass --dataset-dir.")
@@ -118,28 +136,33 @@ def main(argv=None):
         cfg_tbl = Table(show_header=False, box=None, padding=(0, 1))
         cfg_tbl.add_column("Key",   style="bold cyan")
         cfg_tbl.add_column("Value", style="white")
-        cfg_tbl.add_row("config",         cfg_path if args.config else "(defaults)")
-        cfg_tbl.add_row("dataset",        dataset_dir)
-        cfg_tbl.add_row("device",         device)
-        cfg_tbl.add_row("epochs",         str(epochs))
-        cfg_tbl.add_row("batch_size",     str(batch_size))
-        cfg_tbl.add_row("lr",             str(lr))
-        cfg_tbl.add_row("emb_dim/layers", f"{emb_dim} / {layers}")
-        cfg_tbl.add_row("aux_weight",     str(aux_weight))
-        cfg_tbl.add_row("coherence",      str(use_coherence))
-        cfg_tbl.add_row("wst",            str(use_wst))
-        cfg_tbl.add_row("magnitude",      f"{use_mag} (w={mag_weight})")
-        cfg_tbl.add_row("output",         out)
+        cfg_tbl.add_row("config",          cfg_path if args.config else "(defaults)")
+        cfg_tbl.add_row("dataset",         dataset_dir)
+        cfg_tbl.add_row("device",          device)
+        cfg_tbl.add_row("epochs",          str(epochs))
+        cfg_tbl.add_row("batch_size",      str(batch_size))
+        cfg_tbl.add_row("lr",              str(lr))
+        cfg_tbl.add_row("encoder",         encoder_name)
+        cfg_tbl.add_row("emb_dim/layers",  f"{emb_dim} / {layers}")
+        cfg_tbl.add_row("edge_features",   str(edge_features))
+        cfg_tbl.add_row("node_normalizer", node_normalizer)
+        cfg_tbl.add_row("loss_terms",      str([(t["name"], t["weight"]) for t in loss_terms]))
+        cfg_tbl.add_row("wst",             str(use_wst))
+        cfg_tbl.add_row("magnitude",       str(use_mag))
+        cfg_tbl.add_row("output",          out)
         console.print(Panel(cfg_tbl, title="[bold]GNN Detector — Training",
                             border_style="blue"))
 
-    ds = SeismoGraphDataset(dataset_dir, T=n_samples, use_coherence=use_coherence)
+    ds = SeismoGraphDataset(dataset_dir, T=n_samples,
+                            edge_features=edge_features,
+                            node_normalizer=node_normalizer)
     train_loader, val_loader = split_loaders(ds, val_frac, batch_size, seed=seed)
 
-    edge_dim = 3 + (N_COHERENCE_FEATS if use_coherence else 0)
+    has_aux = any(t["name"] == "p_onset_mse" for t in loss_terms)
     model = SeismoGNN(
-        emb_dim=emb_dim, n_layers=layers, edge_dim=edge_dim,
-        aux_head=(aux_weight > 0),
+        emb_dim=emb_dim, n_layers=layers, edge_dim=ds.edge_dim,
+        aux_head=has_aux,
+        encoder=encoder_name,
         use_wst=use_wst, wst_sampling_rate=wst_sr,
         wst_n_samples=ds.T, wst_dim=wst_dim,
         use_mag=use_mag,
@@ -187,7 +210,7 @@ def main(argv=None):
                     f"[cyan]train ep {ep}", total=len(train_loader),
                     loss="?.???", acc="?.???")
                 tr = run_epoch(model, train_loader, opt, device,
-                               aux_weight, mag_weight=mag_weight,
+                               loss_spec=loss_terms,
                                train=True, _progress=batch_prog, _task=tr_task)
                 batch_prog.remove_task(tr_task)
                 va_task = batch_prog.add_task(
@@ -195,7 +218,7 @@ def main(argv=None):
                     loss="?.???", acc="?.???")
                 with torch.no_grad():
                     va = run_epoch(model, val_loader, opt, device,
-                                   aux_weight, mag_weight=mag_weight,
+                                   loss_spec=loss_terms,
                                    train=False, _progress=batch_prog, _task=va_task)
                 batch_prog.remove_task(va_task)
                 epoch_prog.advance(ep_task)
@@ -206,9 +229,11 @@ def main(argv=None):
                     best_epoch = ep
                     torch.save({"model": model.state_dict(), "classes": CLASSES,
                                 "T": ds.T, "args": {
+                                    "encoder": encoder_name,
                                     "emb_dim": emb_dim, "layers": layers,
-                                    "use_coherence": use_coherence,
-                                    "aux_weight": aux_weight,
+                                    "edge_features": edge_features,
+                                    "node_normalizer": node_normalizer,
+                                    "loss_terms": loss_terms,
                                     "use_wst": use_wst,
                                     "wst_sampling_rate": wst_sr,
                                     "wst_dim": wst_dim,
@@ -240,10 +265,10 @@ def main(argv=None):
     else:
         for ep in range(1, epochs + 1):
             tr = run_epoch(model, train_loader, opt, device,
-                           aux_weight, mag_weight=mag_weight, train=True)
+                           loss_spec=loss_terms, train=True)
             with torch.no_grad():
                 va = run_epoch(model, val_loader, opt, device,
-                               aux_weight, mag_weight=mag_weight, train=False)
+                               loss_spec=loss_terms, train=False)
             mag_str = (f" mag_mae {tr['mag_mae']:.2f}/{va['mag_mae']:.2f}"
                        if use_mag else "")
             print(f"ep {ep:3d} | train loss {tr['loss']:.3f} "
@@ -256,9 +281,11 @@ def main(argv=None):
                 best_epoch = ep
                 torch.save({"model": model.state_dict(), "classes": CLASSES,
                             "T": ds.T, "args": {
+                                "encoder": encoder_name,
                                 "emb_dim": emb_dim, "layers": layers,
-                                "use_coherence": use_coherence,
-                                "aux_weight": aux_weight,
+                                "edge_features": edge_features,
+                                "node_normalizer": node_normalizer,
+                                "loss_terms": loss_terms,
                                 "use_wst": use_wst,
                                 "wst_sampling_rate": wst_sr,
                                 "wst_dim": wst_dim,

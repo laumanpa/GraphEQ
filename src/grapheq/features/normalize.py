@@ -5,6 +5,8 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
+from ..registry import register
+
 
 def group_by_station(data: np.ndarray, codes: List[str],
                      comps: Tuple[str, ...] = ("Z", "N", "E")) -> Dict[str, np.ndarray]:
@@ -49,8 +51,7 @@ def normalize_node(x: np.ndarray, return_sigma: bool = False):
 
     If return_sigma=True the robust sigma value before normalisation is also
     returned.  This scalar carries the information that per-node normalisation
-    otherwise discards — critical for magnitude estimation, which depends on
-    absolute amplitude.
+    otherwise discards — critical for magnitude estimation.
     """
     x = np.where(np.isfinite(x), x, 0.0).astype(np.float32)
     mad = float(np.median(np.abs(x - np.median(x))))
@@ -59,3 +60,16 @@ def normalize_node(x: np.ndarray, return_sigma: bool = False):
     if return_sigma:
         return out, sigma
     return out
+
+
+@register("node_normalizer", "waveform_mad")
+def waveform_mad(arr: np.ndarray, meta: dict) -> Tuple[np.ndarray, float]:
+    """MAD-based robust normaliser (registered built-in).
+
+    Signature required by all registered node normalisers:
+      (arr: (3, T) float32, meta: dict) -> (normalised_arr: (3, T), sigma: float)
+
+    *sigma* is the robust amplitude estimate before normalisation.
+    It is stored as ``node_amp`` and used by the magnitude head.
+    """
+    return normalize_node(arr, return_sigma=True)

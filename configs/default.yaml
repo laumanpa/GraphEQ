@@ -3,22 +3,41 @@ dataset:
   val_frac: 0.15
   n_samples: ~            # null = infer from data
 
+# ---------------------------------------------------------------------------
+# Feature configuration
+# Registered edge features are composed in order; each contributes its 'dim'
+# floats to every edge.  Add custom features by registering them and listing
+# the name here.
+# ---------------------------------------------------------------------------
+features:
+  edge: [geodesic]        # add "coherence_cc" for cross-correlation features
+  node_normalizer: waveform_mad
+
 model:
+  encoder: wave           # registered encoder name; default 1-D CNN
   emb_dim: 64
   layers: 3
-  use_coherence: false
   use_wst: false
   use_mag: false
   wst_sampling_rate: 40.0
   wst_dim: 32
 
+# ---------------------------------------------------------------------------
+# Loss terms
+# Each entry references a registered loss function by name.  weight scales
+# its contribution to the total loss.  Add custom terms by registering a
+# function and appending it here.
+# ---------------------------------------------------------------------------
 training:
   epochs: 30
   batch_size: 16
   lr: 1.0e-3
-  aux_weight: 0.2
-  mag_weight: 0.5
   seed: 0
+  loss_terms:
+    - name: cross_entropy
+      weight: 1.0
+    - name: p_onset_mse
+      weight: 0.2
 
 device: auto              # auto = cuda if available, else cpu
 output: gnn_detector.pt

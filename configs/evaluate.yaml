@@ -1,0 +1,18 @@
+evaluation:
+  mode: eval              # eval | ablation
+  dataset_dir: ~          # required
+  ckpt: ~                 # required for mode=eval
+  compare: ~              # optional second checkpoint for direct comparison
+  out_dir: ./eval
+  batch_size: 32
+  target_fpr: 0.01        # false-positive rate for threshold selection
+  device: auto
+
+  # ablation mode only (both checkpoints are trained from scratch):
+  epochs: 40
+  layers: 3
+  aux_weight: 0.2
+  val_frac: 0.15
+  emb_dim: 64
+  lr: 1.0e-3
+  seed: 0

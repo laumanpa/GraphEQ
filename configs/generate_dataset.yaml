@@ -1,0 +1,20 @@
+synthesis:
+  store_id: ~             # required — Fomosto store built with qseis or qssp
+  store_superdir: ./gf_stores
+  n_events: 200
+  out: ./dataset
+  seed: 0
+  download_store: false
+  download_site: pyrocko
+
+  # Source location
+  lat0: 50.40             # ~ Laacher See
+  lon0: 7.27
+
+  # Recording parameters
+  quantity: velocity      # velocity | displacement
+  window_s: 90.0
+
+  # Real noise pool (leave null to use synthetic 1/f noise)
+  real_noise_dir: ~
+  real_noise_prob: 0.95

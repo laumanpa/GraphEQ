@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""CLI: train the GNN detector.
+
+Primary usage (config-driven):
+    python scripts/train.py --config configs/default.yaml
+
+Individual values can be overridden on the command line:
+    python scripts/train.py --config configs/default.yaml --epochs 60 --lr 3e-4
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import numpy as np
+import torch
+
+from grapheq._config import load, get, resolve_device
+from grapheq.data.io import SeismoGraphDataset
+from grapheq.data.schema import CLASSES
+from grapheq.features.coherence import N_COHERENCE_FEATS
+from grapheq.models.gnn import SeismoGNN
+from grapheq.train.loop import run_epoch, save_training_log, split_loaders
+from grapheq.viz.figures import plot_history
+
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import (
+        BarColumn, MofNCompleteColumn, Progress, SpinnerColumn,
+        TaskProgressColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn,
+    )
+    from rich.table import Table
+    _RICH = True
+    console = Console()
+except ImportError:
+    _RICH = False
+    console = None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        description="Train the GNN seismicity detector.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--config", default=None,
+                   help="YAML config file (default: configs/default.yaml).")
+
+    # All flags below are optional overrides — they take precedence over the
+    # config file when provided explicitly on the command line.
+    g = p.add_argument_group("overrides")
+    g.add_argument("--dataset-dir",      default=None)
+    g.add_argument("--val-frac",         type=float, default=None)
+    g.add_argument("--n-samples",        type=int,   default=None,
+                   help="Fixed window length T (null = infer from data).")
+    g.add_argument("--emb-dim",          type=int,   default=None)
+    g.add_argument("--layers",           type=int,   default=None)
+    g.add_argument("--use-coherence",    action="store_true", default=None)
+    g.add_argument("--use-wst",          action="store_true", default=None)
+    g.add_argument("--use-mag",          action="store_true", default=None)
+    g.add_argument("--wst-sampling-rate", type=float, default=None)
+    g.add_argument("--wst-dim",          type=int,   default=None)
+    g.add_argument("--epochs",           type=int,   default=None)
+    g.add_argument("--batch-size",       type=int,   default=None)
+    g.add_argument("--lr",               type=float, default=None)
+    g.add_argument("--aux-weight",       type=float, default=None)
+    g.add_argument("--mag-weight",       type=float, default=None)
+    g.add_argument("--seed",             type=int,   default=None)
+    g.add_argument("--device",           default=None)
+    g.add_argument("--out",              default=None)
+    g.add_argument("--plot",             action="store_true", default=None)
+    g.add_argument("--plot-show",        action="store_true", default=None)
+    args = p.parse_args(argv)
+
+    # ------------------------------------------------------------------
+    # Load config, then apply non-None CLI overrides
+    # ------------------------------------------------------------------
+    cfg_path = args.config or os.path.join(
+        os.path.dirname(__file__), "..", "configs", "default.yaml")
+    cfg = load(cfg_path) if os.path.exists(cfg_path) else {}
+
+    def o(section, key, override, default):
+        return get(cfg, section, key, override=override, default=default)
+
+    dataset_dir      = o("dataset",  "dir",              args.dataset_dir,       None)
+    val_frac         = o("dataset",  "val_frac",          args.val_frac,          0.2)
+    n_samples        = o("dataset",  "n_samples",         args.n_samples,         None)
+    emb_dim          = o("model",    "emb_dim",           args.emb_dim,           64)
+    layers           = o("model",    "layers",            args.layers,            3)
+    use_coherence    = o("model",    "use_coherence",     args.use_coherence,     False)
+    use_wst          = o("model",    "use_wst",           args.use_wst,           False)
+    use_mag          = o("model",    "use_mag",           args.use_mag,           False)
+    wst_sr           = o("model",    "wst_sampling_rate", args.wst_sampling_rate, 40.0)
+    wst_dim          = o("model",    "wst_dim",           args.wst_dim,           32)
+    epochs           = o("training", "epochs",            args.epochs,            30)
+    batch_size       = o("training", "batch_size",        args.batch_size,        16)
+    lr               = o("training", "lr",                args.lr,                1e-3)
+    aux_weight       = o("training", "aux_weight",        args.aux_weight,        0.2)
+    mag_weight       = o("training", "mag_weight",        args.mag_weight,        0.5)
+    seed             = o("training", "seed",              args.seed,              0)
+    device           = resolve_device(get(cfg, "device", override=args.device, default="auto"))
+    out              = get(cfg, "output",     override=args.out,       default="gnn_detector.pt")
+    do_plot          = get(cfg, "plot",       override=args.plot,      default=False)
+    do_plot_show     = get(cfg, "plot_show",  override=args.plot_show, default=False)
+
+    if dataset_dir is None:
+        p.error("dataset dir is required — set dataset.dir in the config or pass --dataset-dir.")
+
+    # ------------------------------------------------------------------
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    if _RICH:
+        cfg_tbl = Table(show_header=False, box=None, padding=(0, 1))
+        cfg_tbl.add_column("Key",   style="bold cyan")
+        cfg_tbl.add_column("Value", style="white")
+        cfg_tbl.add_row("config",         cfg_path if args.config else "(defaults)")
+        cfg_tbl.add_row("dataset",        dataset_dir)
+        cfg_tbl.add_row("device",         device)
+        cfg_tbl.add_row("epochs",         str(epochs))
+        cfg_tbl.add_row("batch_size",     str(batch_size))
+        cfg_tbl.add_row("lr",             str(lr))
+        cfg_tbl.add_row("emb_dim/layers", f"{emb_dim} / {layers}")
+        cfg_tbl.add_row("aux_weight",     str(aux_weight))
+        cfg_tbl.add_row("coherence",      str(use_coherence))
+        cfg_tbl.add_row("wst",            str(use_wst))
+        cfg_tbl.add_row("magnitude",      f"{use_mag} (w={mag_weight})")
+        cfg_tbl.add_row("output",         out)
+        console.print(Panel(cfg_tbl, title="[bold]GNN Detector — Training",
+                            border_style="blue"))
+
+    ds = SeismoGraphDataset(dataset_dir, T=n_samples, use_coherence=use_coherence)
+    train_loader, val_loader = split_loaders(ds, val_frac, batch_size, seed=seed)
+
+    edge_dim = 3 + (N_COHERENCE_FEATS if use_coherence else 0)
+    model = SeismoGNN(
+        emb_dim=emb_dim, n_layers=layers, edge_dim=edge_dim,
+        aux_head=(aux_weight > 0),
+        use_wst=use_wst, wst_sampling_rate=wst_sr,
+        wst_n_samples=ds.T, wst_dim=wst_dim,
+        use_mag=use_mag,
+    ).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if _RICH:
+        console.print(
+            f"[bold]Model:[/bold] {n_params:,} trainable parameters | "
+            f"train={len(train_loader.dataset)} / val={len(val_loader.dataset)} graphs"
+        )
+        console.rule("[bold blue]Training")
+    else:
+        print(f"[model] {n_params:,} parameters | "
+              f"train={len(train_loader.dataset)} val={len(val_loader.dataset)}")
+
+    best_val = -1.0
+    best_epoch = 0
+    history = []
+    counts = np.bincount([g.y for g in ds.graphs], minlength=len(CLASSES))
+    class_counts = {CLASSES[i]: int(counts[i]) for i in range(len(CLASSES))}
+
+    if _RICH:
+        batch_prog = Progress(
+            TextColumn("  {task.description}"),
+            BarColumn(bar_width=28), MofNCompleteColumn(),
+            TextColumn("loss=[cyan]{task.fields[loss]}[/cyan]"
+                       " acc=[green]{task.fields[acc]}[/green]"),
+            console=console, transient=True,
+        )
+        epoch_prog = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold blue]Epoch {task.fields[ep]:>3}/{task.fields[n_ep]}"),
+            BarColumn(), TaskProgressColumn(),
+            TimeElapsedColumn(), TimeRemainingColumn(),
+            console=console,
+        )
+        with epoch_prog, batch_prog:
+            ep_task = epoch_prog.add_task(
+                "Training", total=epochs, ep=0, n_ep=epochs)
+            for ep in range(1, epochs + 1):
+                epoch_prog.update(ep_task, ep=ep)
+                tr_task = batch_prog.add_task(
+                    f"[cyan]train ep {ep}", total=len(train_loader),
+                    loss="?.???", acc="?.???")
+                tr = run_epoch(model, train_loader, opt, device,
+                               aux_weight, mag_weight=mag_weight,
+                               train=True, _progress=batch_prog, _task=tr_task)
+                batch_prog.remove_task(tr_task)
+                va_task = batch_prog.add_task(
+                    f"[green]val   ep {ep}", total=len(val_loader),
+                    loss="?.???", acc="?.???")
+                with torch.no_grad():
+                    va = run_epoch(model, val_loader, opt, device,
+                                   aux_weight, mag_weight=mag_weight,
+                                   train=False, _progress=batch_prog, _task=va_task)
+                batch_prog.remove_task(va_task)
+                epoch_prog.advance(ep_task)
+
+                saved = va["acc_detect"] > best_val
+                if saved:
+                    best_val = va["acc_detect"]
+                    best_epoch = ep
+                    torch.save({"model": model.state_dict(), "classes": CLASSES,
+                                "T": ds.T, "args": {
+                                    "emb_dim": emb_dim, "layers": layers,
+                                    "use_coherence": use_coherence,
+                                    "aux_weight": aux_weight,
+                                    "use_wst": use_wst,
+                                    "wst_sampling_rate": wst_sr,
+                                    "wst_dim": wst_dim,
+                                    "use_mag": use_mag,
+                                },
+                                "best_epoch": best_epoch,
+                                "best_val_acc_detect": best_val}, out)
+                history.append({"epoch": ep, "train": tr, "val": va, "best": saved})
+
+                mag_str = (f"  mag_mae [yellow]{tr['mag_mae']:.2f}[/yellow]/"
+                           f"[yellow]{va['mag_mae']:.2f}[/yellow]"
+                           if use_mag else "")
+                saved_str = "  [bold green]** best **[/bold green]" if saved else ""
+                console.print(
+                    f"Ep [bold]{ep:3d}[/bold]  "
+                    f"train loss [white]{tr['loss']:.3f}[/white] "
+                    f"acc_cls [white]{tr['acc_class']:.3f}[/white] "
+                    f"acc_det [white]{tr['acc_detect']:.3f}[/white]  "
+                    f"val loss [cyan]{va['loss']:.3f}[/cyan] "
+                    f"acc_cls [cyan]{va['acc_class']:.3f}[/cyan] "
+                    f"acc_det [bold cyan]{va['acc_detect']:.3f}[/bold cyan]"
+                    f"{mag_str}{saved_str}"
+                )
+        console.print(Panel(
+            f"[bold green]Best val acc_detect = {best_val:.3f}[/bold green] "
+            f"(epoch {best_epoch})\nModel saved to [bold]{out}[/bold]",
+            title="[bold]Done", border_style="green",
+        ))
+    else:
+        for ep in range(1, epochs + 1):
+            tr = run_epoch(model, train_loader, opt, device,
+                           aux_weight, mag_weight=mag_weight, train=True)
+            with torch.no_grad():
+                va = run_epoch(model, val_loader, opt, device,
+                               aux_weight, mag_weight=mag_weight, train=False)
+            mag_str = (f" mag_mae {tr['mag_mae']:.2f}/{va['mag_mae']:.2f}"
+                       if use_mag else "")
+            print(f"ep {ep:3d} | train loss {tr['loss']:.3f} "
+                  f"acc_cls {tr['acc_class']:.3f} acc_det {tr['acc_detect']:.3f} "
+                  f"|| val loss {va['loss']:.3f} acc_cls {va['acc_class']:.3f} "
+                  f"acc_det {va['acc_detect']:.3f}{mag_str}")
+            saved = va["acc_detect"] > best_val
+            if saved:
+                best_val = va["acc_detect"]
+                best_epoch = ep
+                torch.save({"model": model.state_dict(), "classes": CLASSES,
+                            "T": ds.T, "args": {
+                                "emb_dim": emb_dim, "layers": layers,
+                                "use_coherence": use_coherence,
+                                "aux_weight": aux_weight,
+                                "use_wst": use_wst,
+                                "wst_sampling_rate": wst_sr,
+                                "wst_dim": wst_dim,
+                                "use_mag": use_mag,
+                            },
+                            "best_epoch": best_epoch,
+                            "best_val_acc_detect": best_val}, out)
+            history.append({"epoch": ep, "train": tr, "val": va, "best": saved})
+        print(f"[done] best val acc_detect={best_val:.3f} -> {out}")
+
+    metadata = {
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "config": cfg_path,
+        "n_params": n_params,
+        "T": ds.T,
+        "classes": CLASSES,
+        "class_counts": class_counts,
+        "train_size": len(train_loader.dataset),
+        "val_size": len(val_loader.dataset),
+        "best_epoch": best_epoch,
+        "best_val_acc_detect": best_val,
+    }
+    log_path = save_training_log(out, metadata, history)
+    if _RICH:
+        console.print(f"[green]Training log:[/green] {log_path}")
+    else:
+        print(f"[done] training log: {log_path}")
+
+    if do_plot or do_plot_show:
+        plot_history(log_path, save_png=do_plot, show=do_plot_show)
+
+
+if __name__ == "__main__":
+    main()

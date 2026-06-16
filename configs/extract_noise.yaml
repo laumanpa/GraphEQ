@@ -1,0 +1,23 @@
+extraction:
+  sds_root: ~             # required — root of the SDS archive
+  inventory: ~            # required — glob for StationXML files, e.g. /data/xml/*.xml
+  out_dir: ./noise_pool
+
+  # Time range
+  start: ~                # required — ISO-8601, e.g. 2017-10-01T00:00:00
+  end: ~                  # required — ISO-8601
+
+  # Sampling and filtering
+  target_sps: 40.0
+  bandpass: [0.2, 20.0]   # [flo_hz, fhi_hz]
+
+  # Window selection
+  window_s: 120.0
+  quiet_hour: 3           # UTC hour considered quiet (null = all hours)
+  max_per_station: 50
+
+  # Channel selection (priority order, comma-separated band codes)
+  channel_priority: "HH,BH,EH,SH,HN,DP,DH"
+
+  # Event catalogs to exclude (list of name:path[:timecol] strings)
+  catalogs: []

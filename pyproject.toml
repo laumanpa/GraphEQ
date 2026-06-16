@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "grapheq"
+version = "0.1.0"
+description = "Graph neural network detector for volcanic seismicity (VT/LF/DLF)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "torch",
+    "scipy",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+synthesis  = ["pyrocko"]
+extraction = ["obspy"]
+wst        = ["scatseisnet"]
+viz        = ["matplotlib", "rich"]
+dev        = ["pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100

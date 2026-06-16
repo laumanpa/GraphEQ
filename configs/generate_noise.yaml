@@ -1,0 +1,5 @@
+noise_generation:
+  dataset_dir: ~          # required — existing dataset to match geometry from
+  n_events: 200
+  seed: 0
+  out_dir: ~              # null = write into dataset_dir

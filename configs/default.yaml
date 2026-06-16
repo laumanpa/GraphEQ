@@ -1,0 +1,26 @@
+dataset:
+  dir: ./dataset
+  val_frac: 0.15
+  n_samples: ~            # null = infer from data
+
+model:
+  emb_dim: 64
+  layers: 3
+  use_coherence: false
+  use_wst: false
+  use_mag: false
+  wst_sampling_rate: 40.0
+  wst_dim: 32
+
+training:
+  epochs: 30
+  batch_size: 16
+  lr: 1.0e-3
+  aux_weight: 0.2
+  mag_weight: 0.5
+  seed: 0
+
+device: auto              # auto = cuda if available, else cpu
+output: gnn_detector.pt
+plot: false
+plot_show: false

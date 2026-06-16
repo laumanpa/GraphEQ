@@ -1,0 +1,342 @@
+"""Dataset I/O: build_graph, SeismoGraphDataset, collate, and evaluation loading."""
+from __future__ import annotations
+
+import glob
+import json
+import math
+import os
+from typing import Dict, List, Optional
+
+import numpy as np
+import torch
+import torch.utils.data
+
+from .schema import Graph, CLASSES, CLASS_TO_IDX, geodesic_dist_az
+from ..features.coherence import coherence_features, N_COHERENCE_FEATS
+from ..features.normalize import group_by_station, fix_length, normalize_node
+
+try:
+    from rich.console import Console
+    from rich.progress import (
+        Progress, BarColumn, TextColumn, TimeElapsedColumn,
+        TimeRemainingColumn, MofNCompleteColumn, SpinnerColumn,
+    )
+    from rich.table import Table
+    _RICH = True
+    console = Console()
+except ImportError:
+    _RICH = False
+    console = None  # type: ignore
+
+
+# ---------------------------------------------------------------------------
+# Graph construction
+# ---------------------------------------------------------------------------
+
+def build_graph(npz_path: str, label: dict, T: int,
+                use_coherence: bool = False) -> Optional[Graph]:
+    """Load one event .npz + catalog label and return a Graph or None."""
+    z = np.load(npz_path, allow_pickle=True)
+    data = z["data"].astype(np.float32)
+    codes = [str(c) for c in z["channel_codes"]]
+    dt = float(z["dt"])
+
+    by_sta = group_by_station(data, codes)
+    stations_meta = {s["sta"]: s for s in label.get("stations", [])}
+    stas = [s for s in by_sta.keys() if s in stations_meta]
+    if len(stas) < 2:
+        return None
+
+    # Random node permutation: prevents the network from learning implicit
+    # station identity via node position.  In synthetic data stations are
+    # named S00..Snn alphabetically; real data would have a stable sort order.
+    rng_local = np.random.default_rng(
+        abs(hash(label.get("event_id", ""))) % (2**32))
+    rng_local.shuffle(stas)
+
+    xs_norm, xs_raw, sigmas = [], [], []
+    for s in stas:
+        xn = fix_length(by_sta[s], T)
+        xs_raw.append(xn.astype(np.float32))
+        x_n, sig = normalize_node(xn, return_sigma=True)
+        xs_norm.append(x_n)
+        sigmas.append(sig)
+    x = torch.from_numpy(np.stack(xs_norm, axis=0)).float()  # (N, 3, T)
+
+    # Edges: fully connected without self-loops.
+    # Geometry features (3) + optional coherence features (4).
+    coords = [(stations_meta[s]["lat"], stations_meta[s]["lon"]) for s in stas]
+    src, dst, eattr = [], [], []
+    dist_scale = 50000.0
+    for i in range(len(stas)):
+        for j in range(len(stas)):
+            if i == j:
+                continue
+            d, az = geodesic_dist_az(coords[i][0], coords[i][1],
+                                     coords[j][0], coords[j][1])
+            feats = [d / dist_scale, math.sin(az), math.cos(az)]
+            if use_coherence:
+                feats += coherence_features(xs_raw[i], xs_raw[j], dt)
+            src.append(i)
+            dst.append(j)
+            eattr.append(feats)
+    edge_index = torch.tensor([src, dst], dtype=torch.long)
+    edge_attr = torch.tensor(eattr, dtype=torch.float)
+
+    y = CLASS_TO_IDX.get(label.get("event_class", "NOISE"), 0)
+
+    node_p = torch.full((len(stas),), float("nan"))
+    node_mask = torch.zeros(len(stas), dtype=torch.bool)
+    t_start = label.get("t_start_rel_source_s", None)
+    phases = label.get("phases_rel_source_s", {}) or {}
+    if t_start is not None:
+        for k, s in enumerate(stas):
+            tp = phases.get(s, {}).get("tP", None)
+            if tp is None:
+                continue
+            frac = (tp - t_start) / (T * dt)
+            if 0.0 <= frac <= 1.0:
+                node_p[k] = frac
+                node_mask[k] = True
+
+    # Magnitude side-channel per node: (log10(sigma), log10(dist_m + eps)).
+    # Both amplitude and distance are multi-scale, and magnitude is
+    # logarithmic by definition, so log10 is the natural representation.
+    # dist_m can be missing for NOISE or real data — fill with median over
+    # valid stations, or 50 km as a last resort.
+    dists = []
+    for s in stas:
+        d = phases.get(s, {}).get("dist_m", None)
+        if d is None:
+            d = stations_meta.get(s, {}).get("dist_m", None)
+        dists.append(float(d) if d is not None else None)
+    if any(d is not None for d in dists):
+        med = float(np.median([d for d in dists if d is not None]))
+    else:
+        med = 50000.0
+    dists_filled = [d if d is not None else med for d in dists]
+    node_amp = torch.zeros((len(stas), 2), dtype=torch.float32)
+    for k in range(len(stas)):
+        node_amp[k, 0] = float(np.log10(max(sigmas[k], 1e-12)))
+        node_amp[k, 1] = float(np.log10(max(dists_filled[k], 1.0)))
+
+    mag_raw = label.get("magnitude", None)
+    mag_valid = (mag_raw is not None) and (label.get("event_class") != "NOISE")
+    mag_val = float(mag_raw) if mag_valid else float("nan")
+
+    return Graph(x=x, edge_index=edge_index, edge_attr=edge_attr, y=y,
+                 node_p=node_p, node_mask=node_mask,
+                 node_amp=node_amp, mag=mag_val, mag_valid=mag_valid)
+
+
+def _eid_from_path(p: str) -> str:
+    return os.path.basename(p)[len("event_"):-len(".npz")]
+
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+
+class SeismoGraphDataset(torch.utils.data.Dataset):
+    def __init__(self, dataset_dir: str, T: Optional[int] = None,
+                 use_coherence: bool = False):
+        self.dir = dataset_dir
+        self.use_coherence = use_coherence
+
+        self.catalog: Dict[str, dict] = {}
+        cat_path = os.path.join(dataset_dir, "catalog.jsonl")
+        if not os.path.exists(cat_path):
+            raise SystemExit(f"catalog.jsonl not found in {dataset_dir}")
+        with open(cat_path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                lab = json.loads(line)
+                self.catalog[lab["event_id"]] = lab
+
+        self.paths = sorted(glob.glob(os.path.join(dataset_dir, "event_*.npz")))
+        if not self.paths:
+            raise SystemExit(f"No event_*.npz found in {dataset_dir}")
+
+        if T is None:
+            if _RICH:
+                with console.status("[cyan]Determining window length (T) from data..."):
+                    T = self._infer_T()
+            else:
+                print("[data] Determining window length T ...")
+                T = self._infer_T()
+        self.T = T
+        if _RICH:
+            console.print(f"[green]Window length:[/green] T={self.T} samples")
+
+        self.graphs: List[Graph] = []
+        skipped = 0
+        if _RICH:
+            prog = Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TextColumn("[cyan]{task.fields[ok]} ok"),
+                TextColumn("[red]{task.fields[skip]} skip"),
+                TimeElapsedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+            )
+            with prog:
+                task = prog.add_task(
+                    "[bold cyan]Building graphs...",
+                    total=len(self.paths), ok=0, skip=0,
+                )
+                for p in self.paths:
+                    eid = _eid_from_path(p)
+                    lab = self.catalog.get(eid)
+                    if lab is None:
+                        skipped += 1
+                    else:
+                        g = build_graph(p, lab, self.T,
+                                        use_coherence=self.use_coherence)
+                        if g is None:
+                            skipped += 1
+                        else:
+                            self.graphs.append(g)
+                    prog.update(task, advance=1,
+                                ok=len(self.graphs), skip=skipped)
+        else:
+            for p in self.paths:
+                eid = _eid_from_path(p)
+                lab = self.catalog.get(eid)
+                if lab is None:
+                    skipped += 1
+                    continue
+                g = build_graph(p, lab, self.T, use_coherence=self.use_coherence)
+                if g is None:
+                    skipped += 1
+                    continue
+                self.graphs.append(g)
+
+        if not self.graphs:
+            raise SystemExit("No valid graphs built.")
+
+        counts = np.bincount([g.y for g in self.graphs], minlength=len(CLASSES))
+        if _RICH:
+            console.print(
+                f"[bold green]{len(self.graphs)}[/bold green] graphs loaded "
+                f"(T={self.T}), [red]{skipped}[/red] skipped."
+            )
+            tbl = Table(title="Class distribution", show_header=True,
+                        header_style="bold magenta")
+            tbl.add_column("Class", style="cyan")
+            tbl.add_column("Count", justify="right")
+            tbl.add_column("Fraction", justify="right")
+            total = len(self.graphs)
+            for i, cls in enumerate(CLASSES):
+                n = int(counts[i])
+                tbl.add_row(cls, str(n), f"{n/total:.1%}")
+            console.print(tbl)
+        else:
+            print(f"[data] {len(self.graphs)} graphs loaded (T={self.T}), "
+                  f"{skipped} skipped.")
+            print("[data] Classes:",
+                  {CLASSES[i]: int(counts[i]) for i in range(len(CLASSES))})
+
+    def _infer_T(self) -> int:
+        cfg_path = os.path.join(self.dir, "gen_config.json")
+        ns = []
+        for p in self.paths[:200]:
+            z = np.load(p, allow_pickle=True)
+            ns.append(int(z["data"].shape[1]))
+        if os.path.exists(cfg_path):
+            with open(cfg_path) as fh:
+                cfg = json.load(fh).get("config", {})
+            window_s = cfg.get("window_s", None)
+            if window_s and ns:
+                dt = float(np.load(self.paths[0], allow_pickle=True)["dt"])
+                return int(round(window_s / dt))
+        return int(np.median(ns)) if ns else 3600
+
+    def __len__(self):
+        return len(self.graphs)
+
+    def __getitem__(self, idx):
+        return self.graphs[idx]
+
+
+# ---------------------------------------------------------------------------
+# Collation
+# ---------------------------------------------------------------------------
+
+def collate_graphs(batch: List[Graph]) -> dict:
+    """Block-diagonal batching with batch-index vector (PyG-style pattern)."""
+    xs, edge_indices, edge_attrs = [], [], []
+    ys, node_ps, node_masks, batch_idx = [], [], [], []
+    node_amps, mags, mag_masks = [], [], []
+    node_offset = 0
+    for gi, g in enumerate(batch):
+        n = g.x.size(0)
+        xs.append(g.x)
+        edge_indices.append(g.edge_index + node_offset)
+        edge_attrs.append(g.edge_attr)
+        ys.append(g.y)
+        node_ps.append(g.node_p)
+        node_masks.append(g.node_mask)
+        node_amps.append(g.node_amp)
+        mags.append(g.mag if g.mag_valid else 0.0)
+        mag_masks.append(bool(g.mag_valid))
+        batch_idx.append(torch.full((n,), gi, dtype=torch.long))
+        node_offset += n
+    return {
+        "x": torch.cat(xs, 0),
+        "edge_index": torch.cat(edge_indices, 1),
+        "edge_attr": torch.cat(edge_attrs, 0),
+        "y": torch.tensor(ys, dtype=torch.long),
+        "node_p": torch.cat(node_ps, 0),
+        "node_mask": torch.cat(node_masks, 0),
+        "node_amp": torch.cat(node_amps, 0),
+        "mag": torch.tensor(mags, dtype=torch.float32),
+        "mag_mask": torch.tensor(mag_masks, dtype=torch.bool),
+        "batch": torch.cat(batch_idx, 0),
+        "num_graphs": len(batch),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Evaluation loading (graphs + metadata)
+# ---------------------------------------------------------------------------
+
+def load_graphs_with_meta(dataset_dir: str, T: int,
+                           use_coherence: bool = False):
+    """Load all graphs with per-event metadata for evaluation scripts."""
+    cat_path = os.path.join(dataset_dir, "catalog.jsonl")
+    catalog: Dict[str, dict] = {}
+    with open(cat_path) as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                lab = json.loads(line)
+                catalog[lab["event_id"]] = lab
+
+    graphs, metas = [], []
+    for p in sorted(glob.glob(os.path.join(dataset_dir, "event_*.npz"))):
+        lab = catalog.get(_eid_from_path(p))
+        if lab is None:
+            continue
+        g = build_graph(p, lab, T, use_coherence=use_coherence)
+        if g is None:
+            continue
+        stf = lab.get("stf", {}) or {}
+        fres = stf.get("fres", stf.get("res_fres", None))
+        graphs.append(g)
+        metas.append({
+            "event_class": lab.get("event_class", "NOISE"),
+            "y": CLASS_TO_IDX.get(lab.get("event_class", "NOISE"), 0),
+            "snr": lab.get("snr_db"),
+            "mag": lab.get("magnitude"),
+            "depth": lab.get("depth_m"),
+            "nsta": len(lab.get("stations", [])),
+            "fres": fres,
+        })
+    if not graphs:
+        raise SystemExit(f"No valid graphs in {dataset_dir}")
+    return graphs, metas

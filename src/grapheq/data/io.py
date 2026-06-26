@@ -13,7 +13,8 @@ import numpy as np
 import torch
 import torch.utils.data
 
-from .schema import Graph, CLASSES, CLASS_TO_IDX
+from .schema import Graph, CLASSES, CLASS_TO_IDX, SCHEMA_VERSION
+from .stf_summary import compute_stf_summary
 from .. import registry as _reg
 # Importing features triggers all built-in edge/node registrations
 from ..features import geometry as _  # noqa: F401
@@ -47,7 +48,8 @@ _CACHE_DIR_NAME = ".graph_cache"
 
 def _cache_key(edge_features: List[str], node_normalizer: str,
                T: int, mtime_ns: int) -> str:
-    s = "|".join(sorted(edge_features)) + f":{node_normalizer}:{T}:{mtime_ns}"
+    s = ("|".join(sorted(edge_features))
+         + f":{node_normalizer}:{T}:{mtime_ns}:schema{SCHEMA_VERSION}")
     return hashlib.md5(s.encode()).hexdigest()[:12]
 
 
@@ -214,9 +216,53 @@ def build_graph_from_arrays(
     mag_valid = (mag_raw is not None) and (label.get("event_class") != "NOISE")
     mag_val = float(mag_raw) if mag_valid else float("nan")
 
+    # STF identifiable summary (psi_STF)
+    is_noise = label.get("event_class") == "NOISE"
+    stf_dict = label.get("stf", {}) or {}
+    if stf_dict and not is_noise:
+        stf_stats = compute_stf_summary(stf_dict)
+        stf_valid = all(
+            v == v  # NaN check (NaN != NaN)
+            for v in stf_stats.values()
+        )
+    else:
+        stf_stats = {"fc_hz": float("nan"), "n_falloff": float("nan"),
+                     "dur_s": float("nan"), "centroid_hz": float("nan"),
+                     "complexity": float("nan")}
+        stf_valid = False
+
+    # Source physics: depth, CLVD fraction, ISO fraction
+    depth_m = label.get("depth_m", None)
+    clvd_frac = label.get("clvd_frac", None)
+    iso_frac = label.get("iso_frac", None)
+    src_valid = (
+        not is_noise
+        and depth_m is not None
+        and clvd_frac is not None
+        and iso_frac is not None
+    )
+    if src_valid:
+        src_depth = float(np.log10(max(float(depth_m) / 1000.0, 0.01)))  # log10(km)
+        src_clvd = float(np.clip(float(clvd_frac), 0.0, 1.0))
+        src_iso = float(np.clip(float(iso_frac), 0.0, 1.0))
+    else:
+        src_depth = float("nan")
+        src_clvd = float("nan")
+        src_iso = float("nan")
+
     return Graph(x=x, edge_index=edge_index, edge_attr=edge_attr, y=y,
                  node_p=node_p, node_mask=node_mask,
-                 node_amp=node_amp, mag=mag_val, mag_valid=mag_valid), stas
+                 node_amp=node_amp, mag=mag_val, mag_valid=mag_valid,
+                 stf_fc=stf_stats["fc_hz"],
+                 stf_n=stf_stats["n_falloff"],
+                 stf_dur=stf_stats["dur_s"],
+                 stf_centroid=stf_stats["centroid_hz"],
+                 stf_complex=stf_stats["complexity"],
+                 stf_valid=stf_valid,
+                 src_depth=src_depth,
+                 src_clvd=src_clvd,
+                 src_iso=src_iso,
+                 src_valid=src_valid), stas
 
 
 def build_graph(npz_path: str, label: dict, T: int,
@@ -433,6 +479,9 @@ def collate_graphs(batch: List[Graph]) -> dict:
     xs, edge_indices, edge_attrs = [], [], []
     ys, node_ps, node_masks, batch_idx = [], [], [], []
     node_amps, mags, mag_masks = [], [], []
+    stf_fc_l, stf_n_l, stf_dur_l, stf_centroid_l, stf_complex_l = [], [], [], [], []
+    stf_mask_l = []
+    src_depth_l, src_clvd_l, src_iso_l, src_mask_l = [], [], [], []
     node_offset = 0
     for gi, g in enumerate(batch):
         n = g.x.size(0)
@@ -447,6 +496,58 @@ def collate_graphs(batch: List[Graph]) -> dict:
         mag_masks.append(bool(g.mag_valid))
         batch_idx.append(torch.full((n,), gi, dtype=torch.long))
         node_offset += n
+        stf_fc_l.append(float(g.stf_fc))
+        stf_n_l.append(float(g.stf_n))
+        stf_dur_l.append(float(g.stf_dur))
+        stf_centroid_l.append(float(g.stf_centroid))
+        stf_complex_l.append(float(g.stf_complex))
+        stf_mask_l.append(bool(g.stf_valid))
+        src_depth_l.append(float(g.src_depth))
+        src_clvd_l.append(float(g.src_clvd))
+        src_iso_l.append(float(g.src_iso))
+        src_mask_l.append(bool(g.src_valid))
+
+    stf_mask = np.array(stf_mask_l, dtype=bool)
+
+    def _safe_log10(arr, fallback=0.0):
+        """log10 where valid, fallback elsewhere (avoids log10(NaN/0))."""
+        out = np.full(len(arr), fallback, dtype=np.float32)
+        a = np.array(arr, dtype=np.float64)
+        valid = stf_mask & np.isfinite(a) & (a > 0)
+        out[valid] = np.log10(a[valid]).astype(np.float32)
+        return out
+
+    def _safe_clip(arr, lo, hi, fallback=0.0):
+        out = np.full(len(arr), fallback, dtype=np.float32)
+        a = np.array(arr, dtype=np.float64)
+        valid = stf_mask & np.isfinite(a)
+        out[valid] = np.clip(a[valid], lo, hi).astype(np.float32)
+        return out
+
+    log_fc = _safe_log10(stf_fc_l, fallback=0.0)           # ~[−1, 1.5]
+    n_fall = _safe_clip(stf_n_l, -2.0, 8.0, fallback=0.0)  # amplitude slope
+    log_dur = _safe_log10(stf_dur_l, fallback=0.0)          # ~[−2, 1.5]
+    log_cen = _safe_log10(stf_centroid_l, fallback=0.0)     # ~[−1, 1.5]
+    cplx = _safe_clip(stf_complex_l, 0.0, 1.0, fallback=0.5)
+
+    # stf_params: (B, 5) — [log_fc, n_falloff, log_dur, log_centroid, complexity]
+    stf_params = np.stack([log_fc, n_fall, log_dur, log_cen, cplx], axis=1)
+
+    # src_params: (B, 3) — [log10_depth_km, clvd_frac, iso_frac]
+    src_mask = np.array(src_mask_l, dtype=bool)
+
+    def _safe_direct(arr, lo, hi, fallback=0.0):
+        out = np.full(len(arr), fallback, dtype=np.float32)
+        a = np.array(arr, dtype=np.float64)
+        valid = src_mask & np.isfinite(a)
+        out[valid] = np.clip(a[valid], lo, hi).astype(np.float32)
+        return out
+
+    s_depth = _safe_direct(src_depth_l, -2.0, 3.0, fallback=0.0)  # log10(km): -2..3
+    s_clvd = _safe_direct(src_clvd_l, 0.0, 1.0, fallback=0.0)
+    s_iso = _safe_direct(src_iso_l, 0.0, 1.0, fallback=0.0)
+    src_params = np.stack([s_depth, s_clvd, s_iso], axis=1)
+
     return {
         "x": torch.cat(xs, 0),
         "edge_index": torch.cat(edge_indices, 1),
@@ -459,6 +560,10 @@ def collate_graphs(batch: List[Graph]) -> dict:
         "mag_mask": torch.tensor(mag_masks, dtype=torch.bool),
         "batch": torch.cat(batch_idx, 0),
         "num_graphs": len(batch),
+        "stf_params": torch.from_numpy(stf_params),
+        "stf_mask": torch.tensor(stf_mask_l, dtype=torch.bool),
+        "src_params": torch.from_numpy(src_params),
+        "src_mask": torch.tensor(src_mask_l, dtype=torch.bool),
     }
 
 

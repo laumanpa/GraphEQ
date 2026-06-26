@@ -1,0 +1,192 @@
+# Phase 6: MDN Posterior (NPE Operator)  —  6 Trials
+#
+# Adds MDNHead: a K-component Gaussian mixture posterior over the joint
+# 8-dimensional source parameter space
+#     θ = [log_fc, n_falloff, log_dur, log_centroid, complexity,   (Phase 1)
+#          log_depth_km, clvd_frac, iso_frac]                       (Phase 2)
+#
+# The MDN is the NPE operator from sbi_gnn.pdf: it approximates p(θ|graph)
+# and captures parameter correlations (e.g., depth × clvd, fc × dur) that
+# marginal heteroscedastic heads cannot represent.
+#
+# At inference: mdn_mu/mdn_pi/mdn_logvar give samples from the posterior;
+# the MAP estimate or posterior mean can substitute for point predictions.
+#
+# 100% of non-NOISE events carry valid θ labels, so mdn_mask = non-NOISE mask.
+#
+# Trials sweep:
+#   - MDN-only vs. MDN + marginal heads (Phase 1+2 still present)
+#   - K=3 vs K=5 components
+#   - mdn_nll weight 0.5 / 1.0 / 2.0
+#   - HYBRID boost alongside MDN
+#
+# Run:
+#   srun --time=2-00:00 -u --nodes=1 --ntasks-per-node=1 \
+#        --cpus-per-task=48 --mem=124G \
+#        --gres=gpu:4 --reservation=GPU \
+#        python scripts/sweep.py --config configs/sweep_phase6.yaml
+
+sweep:
+  out_dir: ./sweeps/phase6
+  base_config: configs/default.yaml
+  dataset_dir:     /home/plaumann/slink_qseek/dlf_modelling/dataset_v4
+  val_dataset_dir: /home/plaumann/slink_qseek/dlf_modelling/dataset_v4_val
+  epochs: 60
+  device: auto
+  seed: 42
+  jobs: 4
+  target_fpr: 0.01
+  objective: combined
+  spotcheck:
+    enabled: true
+    top_n: 3
+    threshold_from_eval: true
+    sds_root: /home/plaumann/slink_qseek/data_copy
+    inventory: "/home/plaumann/slink_qseek/metadata2/*.xml"
+    start: '2018-01-13T04:00:00'
+    end:   '2018-01-13T05:30:00'
+    target_sps: 40.0
+    step_s: 15.0
+    knn_k: 10
+    catalogs:
+      - "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat"
+      - "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+    match_tol_s: 30.0
+
+trials:
+  # ── MDN K=5 + all marginal heads (full auxiliary stack) ───────────────────────
+  # Gold-standard: MDN joint posterior + Phase 1 + Phase 2 marginal supervision.
+  - name: p6_00_mdn5_stf_src_w1
+    overrides:
+      features: &coh
+        edge: [geodesic, coherence_cc]
+        node_normalizer: waveform_mad
+      model: &full_stack
+        emb_dim: 64
+        layers: 3
+        use_wst: false
+        heads:
+          - {name: classify}
+          - {name: p_onset}
+          - {name: stf_params}
+          - {name: source_physics}
+          - {name: mdn_posterior, n_components: 5}
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+          - {name: mdn_nll,             weight: 1.0}
+
+  # ── MDN K=5 only — no marginal heads ─────────────────────────────────────────
+  # Tests whether the joint MDN NLL alone provides enough gradient signal
+  # to shape the encoder representation.
+  - name: p6_01_mdn5_only
+    overrides:
+      features: *coh
+      model:
+        emb_dim: 64
+        layers: 3
+        use_wst: false
+        heads:
+          - {name: classify}
+          - {name: p_onset}
+          - {name: mdn_posterior, n_components: 5}
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,  weight: 0.5}
+          - {name: p_onset_mse,    weight: 0.1}
+          - {name: mdn_nll,        weight: 1.0}
+
+  # ── MDN K=3 (simpler mixture — more stable early training) ───────────────────
+  - name: p6_02_mdn3_stf_src_w1
+    overrides:
+      features: *coh
+      model:
+        emb_dim: 64
+        layers: 3
+        use_wst: false
+        heads:
+          - {name: classify}
+          - {name: p_onset}
+          - {name: stf_params}
+          - {name: source_physics}
+          - {name: mdn_posterior, n_components: 3}
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+          - {name: mdn_nll,             weight: 1.0}
+
+  # ── MDN K=5, higher mdn_nll weight ───────────────────────────────────────────
+  # Stronger density estimation — the MDN shapes the representation more.
+  - name: p6_03_mdn5_w2
+    overrides:
+      features: *coh
+      model: *full_stack
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+          - {name: mdn_nll,             weight: 2.0}
+
+  # ── MDN K=5 + HYBRID class boost ─────────────────────────────────────────────
+  # DLF/HYBRID confusion persists; force the CE head to separate them.
+  - name: p6_04_mdn5_hybw2
+    overrides:
+      features: *coh
+      model: *full_stack
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: weighted_cross_entropy, weight: 0.5,
+             class_weights: [1.0, 1.0, 1.0, 1.0, 2.0]}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+          - {name: mdn_nll,             weight: 1.0}
+
+  # ── MDN K=5, larger model (e80) ───────────────────────────────────────────────
+  # More capacity for the joint 8-D density.
+  - name: p6_05_e80_mdn5
+    overrides:
+      features: *coh
+      model:
+        emb_dim: 80
+        layers: 3
+        use_wst: false
+        heads:
+          - {name: classify}
+          - {name: p_onset}
+          - {name: stf_params}
+          - {name: source_physics}
+          - {name: mdn_posterior, n_components: 5}
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+          - {name: mdn_nll,             weight: 1.0}

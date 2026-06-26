@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
@@ -13,6 +13,9 @@ if TYPE_CHECKING:
 R_EARTH = 6371000.0
 CLASSES = ["NOISE", "VT", "LF", "DLF", "HYBRID"]
 CLASS_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
+
+# Bump when Graph fields change to invalidate the on-disk graph cache.
+SCHEMA_VERSION = 3
 
 
 def geodesic_dist_az(lat1: float, lon1: float, lat2: float, lon2: float):
@@ -46,3 +49,15 @@ class Graph:
     node_amp: torch.Tensor    # (N, 2) log10(sigma) and log10(dist_m + eps)
     mag: float                # event magnitude (NaN for NOISE)
     mag_valid: bool           # False for NOISE or missing label
+    # Phase 1: STF identifiable summary  psi_STF
+    stf_fc: float = float("nan")       # median-power frequency [Hz]
+    stf_n: float = float("nan")        # high-frequency amplitude spectral slope
+    stf_dur: float = float("nan")      # STF duration [s]
+    stf_centroid: float = float("nan") # power-weighted spectral centroid [Hz]
+    stf_complex: float = float("nan")  # normalised spectral entropy [0, 1]
+    stf_valid: bool = False            # False for NOISE or missing STF label
+    # Phase 2: source physics supervision
+    src_depth: float = float("nan")    # log10(depth_km), NaN for NOISE
+    src_clvd: float = float("nan")     # CLVD fraction [0, 1], NaN for NOISE
+    src_iso: float = float("nan")      # ISO fraction [0, 1], NaN for NOISE
+    src_valid: bool = False            # False for NOISE or missing label

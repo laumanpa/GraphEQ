@@ -101,6 +101,104 @@ def weighted_cross_entropy_loss(outputs: dict, batch: dict,
     return F.cross_entropy(outputs["logits"], batch["y"], weight=w)
 
 
+@register("loss", "mdn_nll")
+def mdn_nll_loss(outputs: dict, batch: dict, **_) -> torch.Tensor:
+    """Negative log-likelihood for the MDN posterior over the joint 8-D source space.
+
+    theta = cat([stf_params(5), src_params(3)]) for each event.
+
+    Only trains on events where both stf_mask and src_mask are True.
+    In practice this is 100% of non-NOISE events in the synthetic dataset.
+
+    NLL  = -log sum_k [ pi_k * N(theta; mu_k, exp(logvar_k)) ]
+         = -logsumexp_k [ log_pi_k + log N(theta; mu_k, exp(logvar_k)) ]
+    """
+    mdn_pi = outputs.get("mdn_pi")
+    mdn_mu = outputs.get("mdn_mu")
+    mdn_logvar = outputs.get("mdn_logvar")
+    if mdn_pi is None:
+        return torch.tensor(0.0, device=outputs["logits"].device)
+
+    stf_mask = batch.get("stf_mask")
+    src_mask = batch.get("src_mask")
+    if stf_mask is None or src_mask is None:
+        return torch.tensor(0.0, device=mdn_pi.device)
+
+    mask = stf_mask & src_mask
+    if not mask.any():
+        return torch.tensor(0.0, device=mdn_pi.device)
+
+    # Joint target: theta (M, D=8)
+    theta = torch.cat([batch["stf_params"], batch["src_params"]], dim=1)
+    theta_m = theta[mask]                          # (M, D)
+    pi_m = mdn_pi[mask]                            # (M, K)
+    mu_m = mdn_mu[mask]                            # (M, K, D)
+    lv_m = mdn_logvar[mask]                        # (M, K, D)
+
+    # Per-component log-prob (diagonal Gaussian): (M, K)
+    diff = theta_m.unsqueeze(1) - mu_m             # (M, K, D)
+    log_component = -0.5 * (lv_m + diff.pow(2) * torch.exp(-lv_m)).sum(-1)
+
+    # Log mixture weights
+    log_pi = F.log_softmax(pi_m, dim=-1)           # (M, K)
+
+    # NLL via log-sum-exp for numerical stability
+    log_mix = torch.logsumexp(log_pi + log_component, dim=-1)  # (M,)
+    return -log_mix.mean()
+
+
+@register("loss", "source_physics_nll")
+def source_physics_nll_loss(outputs: dict, batch: dict) -> torch.Tensor:
+    """Heteroscedastic Gaussian NLL for source physics parameters.
+
+    batch["src_params"]: (B, 3) — [log10_depth_km, clvd_frac, iso_frac]
+    batch["src_mask"]:   (B,) bool
+
+    Per-class statistics make these highly discriminative:
+        depth: VT ~0.83 (7km), LF ~0.47 (3km), DLF/HYBRID ~1.4 (25km)
+        clvd:  VT ~0.05, LF ~0.15, DLF ~0.18
+        iso:   VT ~0.025, LF/DLF ~0.075
+    """
+    src_pred = outputs.get("src_pred")
+    src_logvar = outputs.get("src_logvar")
+    if src_pred is None or src_logvar is None:
+        return torch.tensor(0.0, device=outputs["logits"].device)
+    mask = batch.get("src_mask")
+    if mask is None or not mask.any():
+        return torch.tensor(0.0, device=src_pred.device)
+    target = batch["src_params"][mask]     # (M, 3)
+    pred = src_pred[mask]                  # (M, 3)
+    lv = src_logvar[mask]                  # (M, 3)
+    diff = target - pred
+    return 0.5 * (lv + diff.pow(2) * torch.exp(-lv)).mean()
+
+
+@register("loss", "stf_param_nll")
+def stf_param_nll_loss(outputs: dict, batch: dict) -> torch.Tensor:
+    """Heteroscedastic NLL for STF summary params + BCE for complexity.
+
+    batch["stf_params"]: (B, 5) — [log_fc, n_falloff, log_dur, log_centroid, complexity]
+    batch["stf_mask"]:   (B,) bool
+
+    outputs["stf_pred"]:   (B, 5) — continuous means (indices 0-3) + complexity logit (index 4)
+    outputs["stf_logvar"]: (B, 4) — log-variance for continuous params
+    """
+    stf_pred = outputs.get("stf_pred")
+    stf_logvar = outputs.get("stf_logvar")
+    if stf_pred is None or stf_logvar is None:
+        return torch.tensor(0.0, device=outputs["logits"].device)
+    mask = batch.get("stf_mask")
+    if mask is None or not mask.any():
+        return torch.tensor(0.0, device=stf_pred.device)
+    target = batch["stf_params"][mask]         # (M, 5)
+    pred = stf_pred[mask]                      # (M, 5)
+    lv = stf_logvar[mask]                      # (M, 4)
+    diff = target[:, :4] - pred[:, :4]
+    nll = 0.5 * (lv + diff.pow(2) * torch.exp(-lv)).mean()
+    bce = F.binary_cross_entropy_with_logits(pred[:, 4], target[:, 4])
+    return nll + bce
+
+
 @register("loss", "magnitude_nll")
 def magnitude_nll_loss(outputs: dict, batch: dict) -> torch.Tensor:
     """Heteroscedastic Gaussian NLL for per-graph magnitude estimation.

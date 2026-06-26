@@ -1,0 +1,47 @@
+dataset:
+  dir: /home/plaumann/slink_qseek/dlf_modelling/dataset_v4
+  val_frac: 0.15
+  n_samples: null
+  cache: true
+  num_workers: 0
+features:
+  edge:
+  - geodesic
+  - coherence_cc
+  node_normalizer: waveform_mad
+model:
+  encoder: wave
+  emb_dim: 64
+  layers: 3
+  use_wst: false
+  wst_sampling_rate: 40.0
+  wst_dim: 32
+  heads:
+  - name: classify
+  - name: p_onset
+training:
+  epochs: 60
+  batch_size: 32
+  lr: 0.001
+  seed: 42
+  best_metric: combined
+  loss_terms:
+  - name: weighted_cross_entropy
+    weight: 1.0
+    class_weights:
+    - 1.0
+    - 1.0
+    - 1.0
+    - 1.0
+    - 2.0
+  - name: p_onset_mse
+    weight: 0.2
+  lr_schedule:
+    type: onecycle
+    pct_start: 0.1
+    div_factor: 10
+    final_div_factor: 1000
+device: auto
+output: gnn_detector.pt
+plot: false
+plot_show: false

@@ -1,0 +1,41 @@
+# Real-data sliding-window detection on an SDS archive.
+#
+# Example:
+#   python scripts/detect.py --config configs/detect.yaml
+#
+# All fields are overridable on the command line.  Set required fields below
+# (sds_root, inventory, ckpt, start, end) and run.
+
+inference:
+  # --- Required ----------------------------------------------------------
+  sds_root: ~              # path to SDS archive root
+  inventory: ~             # glob for StationXML, e.g. "/data/stationxml/*.xml"
+  ckpt: ~                  # trained checkpoint, e.g. "gnn_detector.pt"
+  start: ~                 # ISO time, e.g. "2018-01-13T04:00:00"
+  end: ~                   # ISO time, e.g. "2018-01-13T05:30:00"
+
+  # --- Sampling / windowing ---------------------------------------------
+  target_sps: 40.0          # must match the GF store / training rate
+  step_s: 15.0              # sliding-window step in seconds
+  bandpass: [0.2, 20.0]     # must match synthesis (GenConfig.bandpass = (0.2, 20.0))
+  output_unit: VEL          # response-removal target unit (VEL / DISP / ACC)
+  no_remove_response: false # set true to skip response removal (test only)
+  zerophase_filter: false   # match generator's causal filter
+
+  # --- Detection ---------------------------------------------------------
+  threshold: 0.5            # take from evaluate.py metrics.json
+  knn_k: 10                 # keep k strongest stations per window
+  batch_windows: 32         # windows per forward pass
+  merge_gap: 30.0           # cluster windows within this gap as one event
+
+  # --- Catalog comparison (optional) ------------------------------------
+  catalogs: []              # list of "name:path[:timecol]" specs
+  # e.g.:
+  # catalogs:
+  #   - "qseek:/data/qseek/catalog.csv"
+  #   - "dlf:/data/dlf_catalog.dat"
+  match_tol_s: 10.0         # detection <-> catalog matching tolerance
+
+  out_dir: ./realdata_eval
+
+device: auto                # auto / cuda / cpu

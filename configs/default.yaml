@@ -40,6 +40,12 @@ training:
   batch_size: 16
   lr: 1.0e-3
   seed: 0
+  # Validation metric tracked for the best checkpoint.
+  # combined  = 0.8*acc_class + 0.2*acc_detect (recommended)
+  # acc_class = class-discrimination accuracy only
+  # val_loss  = minimise total validation loss
+  # acc_detect = detect-only (saturates at 1.0 early; for compat only)
+  best_metric: combined
   loss_terms:
     - name: cross_entropy
       weight: 1.0

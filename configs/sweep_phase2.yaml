@@ -1,0 +1,202 @@
+# Phase 2: Architecture & Hyper-parameter Search (16 Trials)
+#
+# Based on Phase 1 winner: 001_coh (AP=0.997, recall=96.7%, FPR=1.1%)
+# Fixed: coherence CC edge features, no WST, no magnitude head.
+# Sweeps: emb_dim x n_layers x lr x batch_size x p_onset_weight
+#
+# Run:
+#   srun --time=2-00:00 -u --nodes=1 --ntasks-per-node=1 \
+#        --cpus-per-task=48 --mem=124G \
+#        --gres=gpu:4 --reservation=GPU \
+#        python scripts/sweep.py --config configs/sweep_phase2.yaml
+
+sweep:
+  out_dir: ./sweeps/phase2
+  base_config: configs/default.yaml
+  dataset_dir:     /home/plaumann/slink_qseek/dlf_modelling/dataset_v3
+  val_dataset_dir: /home/plaumann/slink_qseek/dlf_modelling/dataset_v3_val
+  epochs: 40
+  device: auto
+  seed: 0
+  jobs: 4
+  target_fpr: 0.01
+  objective: combined
+  spotcheck:
+    enabled: true
+    top_n: 3
+    threshold_from_eval: true
+    sds_root: /home/plaumann/slink_qseek/data_copy
+    inventory: "/home/plaumann/slink_qseek/metadata2/*.xml"
+    start: '2018-01-13T04:00:00'
+    end: '2018-01-13T05:30:00'
+    target_sps: 40.0
+    step_s: 15.0
+    knn_k: 10
+    catalogs:
+      - "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat"
+      - "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+    match_tol_s: 30.0
+  _phase2_meta:
+    based_on_phase1_trial: 001_coh
+    note: >
+      Sweeps architecture (emb_dim, layers) and training (lr, batch_size,
+      p_onset_weight). All trials use coherence CC edge features only — the
+      single biggest driver from Phase 1. Magnitude head excluded to keep
+      the classification head uncontaminated (101_coh_mag showed LF mode
+      collapse when magnitude loss was added without WST).
+
+trials:
+  # ── reference: near Phase 1 default (emb64/L3) ─────────────────────────────
+  - name: p2_00_e64_L3_lr3e-4_pw0.2
+    overrides:
+      features:
+        edge: &coh [geodesic, coherence_cc]
+      model: {emb_dim: 64, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0003
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  # ── wider ───────────────────────────────────────────────────────────────────
+  - name: p2_01_e128_L3_lr3e-4_pw0.2
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0003
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  # ── deeper ──────────────────────────────────────────────────────────────────
+  - name: p2_02_e64_L4_lr3e-4_pw0.2
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 64, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0003
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  # ── wider + deeper ──────────────────────────────────────────────────────────
+  - name: p2_03_e128_L4_lr3e-4_pw0.1
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0003
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.1}]
+
+  # ── higher lr ───────────────────────────────────────────────────────────────
+  - name: p2_04_e64_L3_lr1e-3_pw0.2
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 64, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.001
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  - name: p2_05_e128_L3_lr1e-3_pw0.2
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.001
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  - name: p2_06_e64_L4_lr1e-3_pw0.1
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 64, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.001
+        batch_size: 32
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.1}]
+
+  - name: p2_07_e128_L4_lr1e-3_pw0.1
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.001
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.1}]
+
+  # ── medium model, mid lr ────────────────────────────────────────────────────
+  - name: p2_08_e96_L3_lr5e-4_pw0.2
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 96, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0005
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  - name: p2_09_e96_L4_lr7e-4_pw0.1
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 96, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0007
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.1}]
+
+  # ── strong p_onset supervision ──────────────────────────────────────────────
+  - name: p2_10_e64_L3_lr5e-4_pw0.5
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 64, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0005
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.5}]
+
+  - name: p2_11_e128_L4_lr3e-4_pw0.5
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0003
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.5}]
+
+  # ── minimal p_onset ─────────────────────────────────────────────────────────
+  - name: p2_12_e128_L3_lr5e-4_pw0.05
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 3, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0005
+        batch_size: 32
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.05}]
+
+  # ── large batch ─────────────────────────────────────────────────────────────
+  - name: p2_13_e128_L2_lr8e-4_pw0.2
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 128, layers: 2, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.0008
+        batch_size: 32
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.2}]
+
+  # ── small / fast ─────────────────────────────────────────────────────────────
+  - name: p2_14_e32_L2_lr2e-3_pw0.5
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 32, layers: 2, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.002
+        batch_size: 32
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.5}]
+
+  - name: p2_15_e32_L4_lr1e-3_pw0.1
+    overrides:
+      features: {edge: *coh}
+      model: {emb_dim: 32, layers: 4, use_wst: false, heads: [{name: classify}, {name: p_onset}]}
+      training:
+        lr: 0.001
+        batch_size: 16
+        loss_terms: [{name: cross_entropy, weight: 1.0}, {name: p_onset_mse, weight: 0.1}]

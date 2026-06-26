@@ -52,6 +52,14 @@ import torch.nn.functional as F
 from ..registry import register
 
 
+@register("loss", "focal")
+def focal_loss(outputs: dict, batch: dict, gamma: float = 2.0, **_) -> torch.Tensor:
+    """Focal loss — down-weights easy examples to focus on hard ones."""
+    ce = F.cross_entropy(outputs["logits"], batch["y"], reduction="none")
+    p_t = torch.exp(-ce)
+    return ((1 - p_t) ** gamma * ce).mean()
+
+
 @register("loss", "cross_entropy")
 def cross_entropy_loss(outputs: dict, batch: dict) -> torch.Tensor:
     """Standard softmax cross-entropy for 5-class event classification."""
@@ -72,6 +80,25 @@ def p_onset_mse_loss(outputs: dict, batch: dict) -> torch.Tensor:
     if not mask.any():
         return torch.tensor(0.0, device=outputs["logits"].device)
     return F.mse_loss(node_onset[mask], batch["node_p"][mask])
+
+
+@register("loss", "weighted_cross_entropy")
+def weighted_cross_entropy_loss(outputs: dict, batch: dict,
+                                 class_weights: list = None,
+                                 **_) -> torch.Tensor:
+    """Cross-entropy with per-class weights to address HYBRID under-recall.
+
+    Pass via config:
+        - name: weighted_cross_entropy
+          weight: 1.0
+          class_weights: [1.0, 1.0, 1.0, 1.0, 3.0]  # NOISE VT LF DLF HYBRID
+    """
+    device = outputs["logits"].device
+    if class_weights is not None:
+        w = torch.tensor(class_weights, dtype=torch.float32, device=device)
+    else:
+        w = None
+    return F.cross_entropy(outputs["logits"], batch["y"], weight=w)
 
 
 @register("loss", "magnitude_nll")

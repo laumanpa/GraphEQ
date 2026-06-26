@@ -1,0 +1,120 @@
+# Phase 1: Plugin-Ablation (8 Trials, 2³ faktoriell)
+#
+# Beantwortet die Frage: welche Plugin-Erweiterung hilft wirklich?
+# Coherence × WST × Magnitude in allen 2^3 = 8 Kombinationen.
+# Alle anderen Hyperparameter fix (Encoder, Lernrate, Loss-Gewichte).
+#
+# Aufruf:
+#   python scripts/sweep.py --config configs/sweep_phase1.yaml
+#
+# Laufzeit-Schaetzung: 8 Trials × 30 Epochs × ~30s/Epoch (GPU) ≈ 2 Stunden.
+
+sweep:
+  out_dir: ./sweeps/phase1
+  base_config: configs/default.yaml
+
+  # MUSS angepasst werden:
+  dataset_dir:     /home/plaumann/slink_qseek/dlf_modelling/dataset_v3
+  val_dataset_dir: /home/plaumann/slink_qseek/dlf_modelling/dataset_v3_val
+
+  epochs: 30
+  device: auto
+  seed: 0
+  jobs: 4                   # 1 = sequenziell; >1 fuer parallele GPU-Plaetze
+  target_fpr: 0.01
+  objective: combined
+
+  # Echtdaten-Spot-Check fuer Top-3 Konfigurationen
+  spotcheck:
+    enabled: true                  # auf true setzen, sobald SDS-Pfad gepflegt
+    top_n: 3
+    threshold_from_eval: true       # nutzt Schwelle aus evaluate.py
+    sds_root:  /home/plaumann/slink_qseek/data_copy
+    inventory: "/home/plaumann/slink_qseek/metadata2/*.xml"
+    start: 2018-01-13T04:00:00
+    end:   2018-01-13T05:30:00
+    target_sps: 40.0
+    step_s: 15.0
+    knn_k: 10
+    catalogs:
+      - "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat"
+      - "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+    match_tol_s: 30.0
+
+trials:
+  # Baseline: keine Plugin-Erweiterungen
+  - name: 000_baseline
+    overrides:
+      features: {edge: [geodesic]}
+      model:
+        heads: [{name: classify}, {name: p_onset}]
+        use_wst: false
+
+  - name: 001_coh
+    overrides:
+      features: {edge: [geodesic, coherence_cc]}
+      model:
+        heads: [{name: classify}, {name: p_onset}]
+        use_wst: false
+
+  - name: 010_wst
+    overrides:
+      features: {edge: [geodesic]}
+      model:
+        heads: [{name: classify}, {name: p_onset}]
+        use_wst: true
+
+  - name: 011_coh_wst
+    overrides:
+      features: {edge: [geodesic, coherence_cc]}
+      model:
+        heads: [{name: classify}, {name: p_onset}]
+        use_wst: true
+
+  - name: 100_mag
+    overrides:
+      features: {edge: [geodesic]}
+      model:
+        heads: [{name: classify}, {name: p_onset}, {name: magnitude}]
+        use_wst: false
+      training:
+        loss_terms:
+          - {name: cross_entropy, weight: 1.0}
+          - {name: p_onset_mse,   weight: 0.2}
+          - {name: magnitude_nll, weight: 0.5}
+
+  - name: 101_coh_mag
+    overrides:
+      features: {edge: [geodesic, coherence_cc]}
+      model:
+        heads: [{name: classify}, {name: p_onset}, {name: magnitude}]
+        use_wst: false
+      training:
+        loss_terms:
+          - {name: cross_entropy, weight: 1.0}
+          - {name: p_onset_mse,   weight: 0.2}
+          - {name: magnitude_nll, weight: 0.5}
+
+  - name: 110_wst_mag
+    overrides:
+      features: {edge: [geodesic]}
+      model:
+        heads: [{name: classify}, {name: p_onset}, {name: magnitude}]
+        use_wst: true
+      training:
+        loss_terms:
+          - {name: cross_entropy, weight: 1.0}
+          - {name: p_onset_mse,   weight: 0.2}
+          - {name: magnitude_nll, weight: 0.5}
+
+  - name: 111_coh_wst_mag
+    overrides:
+      features: {edge: [geodesic, coherence_cc]}
+      model:
+        heads: [{name: classify}, {name: p_onset}, {name: magnitude}]
+        use_wst: true
+      training:
+        loss_terms:
+          - {name: cross_entropy, weight: 1.0}
+          - {name: p_onset_mse,   weight: 0.2}
+          - {name: magnitude_nll, weight: 0.5}

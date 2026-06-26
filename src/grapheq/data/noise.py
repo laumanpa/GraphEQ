@@ -499,3 +499,142 @@ def extract_noise(sds_root: str, inventory_glob: str, out_dir: str,
     total = sum(counts.values())
     print(f"[noise_ex] {total} noise snippets -> {out_dir}")
     return total
+
+
+# ---------------------------------------------------------------------------
+# Build NOISE-class training graphs from the real noise pool
+# ---------------------------------------------------------------------------
+
+def generate_real_noise_graphs(
+        noise_pool_dir: str,
+        inventory_glob: str,
+        out_dir: str,
+        n_events: int,
+        T: int,
+        dt: float,
+        n_stations_range: Tuple[int, int] = (5, 15),
+        seed: int = 0,
+) -> int:
+    """Create NOISE-class graph events from real station noise snippets.
+
+    Each generated event picks ``n_stations`` random stations, loads one
+    of their pre-extracted noise windows, crops to ``T`` samples, and
+    writes a dataset-compatible .npz + catalog entry.
+
+    Parameters
+    ----------
+    noise_pool_dir
+        Directory produced by :func:`extract_noise` (one .npz per
+        station-window containing ``{'noise': (3, N)}``).
+    inventory_glob
+        Glob for StationXML files — used to get station coordinates.
+    out_dir
+        Output dataset directory (appended to existing catalog.jsonl).
+    n_events
+        Number of NOISE graph events to generate.
+    T
+        Window length in samples (must be <= pool snippet length).
+    dt
+        Sampling interval in seconds.
+    n_stations_range
+        (min, max) number of stations per graph (inclusive).
+    seed
+        RNG seed for reproducibility.
+    """
+    from obspy import read_inventory
+
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Read station coordinates from inventory
+    paths = sorted(glob.glob(inventory_glob))
+    if not paths:
+        raise SystemExit(f"No StationXML at {inventory_glob}")
+    inv = read_inventory(paths[0])
+    for p in paths[1:]:
+        inv += read_inventory(p)
+    coords: dict = {}
+    for net in inv:
+        for sta in net:
+            key = f"{net.code}.{sta.code}"
+            coords[key] = (float(sta.latitude), float(sta.longitude))
+
+    # Index the noise pool: {station_key: [path, ...]}
+    pool: dict = {}
+    for fpath in glob.glob(os.path.join(noise_pool_dir, "*.npz")):
+        fname = os.path.basename(fpath)
+        sta_key = fname.split("_")[0]
+        if sta_key in coords:
+            pool.setdefault(sta_key, []).append(fpath)
+    if len(pool) < 2:
+        raise SystemExit(f"Too few stations in noise pool with known coordinates: {len(pool)}")
+    print(f"[real_noise] {len(pool)} stations, "
+          f"{sum(len(v) for v in pool.values())} snippets -> {n_events} graphs")
+
+    pool_keys = sorted(pool.keys())
+    rng = np.random.default_rng(seed)
+    cat_path = os.path.join(out_dir, "catalog.jsonl")
+    n_ok = 0
+
+    with open(cat_path, "a") as cat:
+        for i in range(n_events):
+            n_sta = int(rng.integers(n_stations_range[0],
+                                     min(n_stations_range[1], len(pool_keys)) + 1))
+            chosen = rng.choice(pool_keys, size=n_sta, replace=False).tolist()
+
+            data_rows, codes, stations_meta = [], [], []
+            ok = True
+            for si, sta_key in enumerate(chosen):
+                fpath = pool[sta_key][int(rng.integers(len(pool[sta_key])))]
+                try:
+                    arr = np.load(fpath)["noise"]  # (3, N)
+                except Exception:
+                    ok = False; break
+                if arr.shape[1] < T:
+                    ok = False; break
+                # Random crop within the snippet
+                max_start = arr.shape[1] - T
+                start = int(rng.integers(0, max_start + 1))
+                arr = arr[:, start:start + T].astype(np.float32)
+
+                alias = f"S{si:02d}"
+                for ci, comp in enumerate("ZNE"):
+                    data_rows.append(arr[ci])
+                    codes.append(f".{alias}..{comp}")
+                lat, lon = coords[sta_key]
+                stations_meta.append({
+                    "sta": alias, "lat": lat, "lon": lon,
+                    "dist_m": None, "az_deg": None,
+                })
+            if not ok:
+                continue
+
+            data = np.stack(data_rows, axis=0).astype(np.float32)
+            eid = f"realnoise_{i:06d}"
+            np.savez_compressed(
+                os.path.join(out_dir, f"event_{eid}.npz"),
+                data=data, channel_codes=np.array(codes),
+                dt=np.float32(dt), event_class="NOISE")
+            label = {
+                "event_id": eid,
+                "event_class": "NOISE",
+                "is_kinematic_resonance": False,
+                "depth_m": None, "magnitude": None, "scalar_moment_Nm": None,
+                "strike": None, "dip": None, "rake": None,
+                "clvd_frac": None, "iso_frac": None,
+                "stf": {"stf": "none"},
+                "snr_db": None, "quantity": None,
+                "dt_s": float(dt),
+                "n_channels": int(data.shape[0]),
+                "n_samples": int(data.shape[1]),
+                "t_start_rel_source_s": None,
+                "stations": stations_meta,
+                "phases_rel_source_s": {},
+                "channel_codes": codes,
+            }
+            cat.write(json.dumps(label) + "\n")
+            n_ok += 1
+            if (n_ok % 200 == 0):
+                print(f"[real_noise] {n_ok}/{n_events} graphs written")
+
+    print(f"[real_noise] {n_ok} real NOISE graphs -> {out_dir}")
+    return n_ok

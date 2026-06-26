@@ -1,0 +1,37 @@
+Embedding diagnostics — p2_03_e128_L4_lr3e-4_pw0.1
+============================================================
+
+kNN purity (k=20, cosine distance)
+  Fraction of k nearest neighbours sharing the same class.
+  1.0 = perfectly isolated cluster; 0.2 = random (5 classes)
+
+  NOISE    1.000  █████████████████████████████
+  VT       0.975  █████████████████████████████
+  DLF      0.837  █████████████████████████
+  LF       0.819  ████████████████████████
+  HYBRID   0.716  █████████████████████
+
+
+Cosine distance matrix between class centroids
+  (lower = closer; 0 = identical direction; 1 = orthogonal)
+
+           NOISE      VT      LF     DLF  HYBRID
+  NOISE  -0.0000  0.4771  0.4203  0.6056  0.4299
+  VT      0.4771  0.0000  0.4497  0.6009  0.4360
+  LF      0.4203  0.4497  0.0000  0.4019  0.4428
+  DLF     0.6056  0.6009  0.4019  0.0000  0.2107
+  HYBRID  0.4299  0.4360  0.4428  0.2107  0.0000
+
+
+HYBRID centroid nearest neighbours:
+  DLF       cosine dist = 0.2107
+  NOISE     cosine dist = 0.4299
+  VT        cosine dist = 0.4360
+  LF        cosine dist = 0.4428
+
+
+HYBRID predictions (n=296):
+  predicted VT      :    1  (0.3%)
+  predicted LF      :    5  (1.7%)
+  predicted DLF     :   41  (13.9%)
+  predicted HYBRID  :  249  (84.1%)

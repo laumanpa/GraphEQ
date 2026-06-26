@@ -41,6 +41,30 @@ except ImportError:
     console = None
 
 
+def _score(va_metrics: dict, metric: str) -> float:
+    """Best-checkpoint score for one validation epoch.
+
+    Higher is always better (val_loss is negated so the same ">"
+    comparison works for all four options).
+
+    Why a "combined" default: in epoch 1 the model already separates
+    NOISE from non-NOISE near-perfectly on synthetic data, so
+    ``acc_detect`` saturates to 1.0 and the best-checkpoint never updates
+    again, freezing an untrained model.  ``acc_class`` keeps improving
+    over the full training run (the actual class-discrimination signal),
+    and weighting it with a small ``acc_detect`` component breaks ties
+    without re-introducing the saturation trap.
+    """
+    if metric == "acc_class":
+        return float(va_metrics["acc_class"])
+    if metric == "acc_detect":
+        return float(va_metrics["acc_detect"])
+    if metric == "val_loss":
+        return -float(va_metrics["loss"])    # minimise -> negate
+    # "combined" (default)
+    return 0.8 * float(va_metrics["acc_class"]) + 0.2 * float(va_metrics["acc_detect"])
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         description="Train the GNN seismicity detector.",
@@ -69,6 +93,13 @@ def main(argv=None):
     g.add_argument("--aux-weight",       type=float, default=None)
     g.add_argument("--mag-weight",       type=float, default=None)
     g.add_argument("--seed",             type=int,   default=None)
+    g.add_argument("--best-metric",      default=None,
+                   choices=[None, "combined", "acc_class", "val_loss", "acc_detect"],
+                   help="Which validation metric to track for the best "
+                        "checkpoint. 'combined' = 0.8*acc_class + 0.2*acc_detect "
+                        "(recommended default). 'acc_detect' is kept for "
+                        "compatibility with old runs but typically saturates "
+                        "to 1.0 in epoch 1 and never updates after that.")
     g.add_argument("--device",           default=None)
     g.add_argument("--out",              default=None)
     g.add_argument("--plot",             action="store_true", default=None)
@@ -111,6 +142,8 @@ def main(argv=None):
     batch_size   = o("training", "batch_size",        args.batch_size,        16)
     lr           = o("training", "lr",                args.lr,                1e-3)
     seed         = o("training", "seed",              args.seed,              0)
+    best_metric  = o("training", "best_metric",       args.best_metric,       "combined")
+    lr_schedule  = get(cfg, "training", "lr_schedule", override=None, default=None)
     device       = resolve_device(get(cfg, "device", override=args.device, default="auto"))
     out          = get(cfg, "output",    override=args.out,       default="gnn_detector.pt")
     do_plot      = get(cfg, "plot",      override=args.plot,      default=False)
@@ -160,6 +193,7 @@ def main(argv=None):
         cfg_tbl.add_row("node_normalizer", node_normalizer)
         cfg_tbl.add_row("heads",           str([h["name"] if isinstance(h, dict) else h for h in head_specs]))
         cfg_tbl.add_row("loss_terms",      str([(t["name"], t["weight"]) for t in loss_terms]))
+        cfg_tbl.add_row("best_metric",     best_metric)
         cfg_tbl.add_row("wst",             str(use_wst))
         cfg_tbl.add_row("output",          out)
         console.print(Panel(cfg_tbl, title="[bold]GNN Detector — Training",
@@ -180,6 +214,29 @@ def main(argv=None):
         wst_n_samples=ds.T, wst_dim=wst_dim,
     ).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
+
+    scheduler = None
+    if lr_schedule:
+        stype = lr_schedule.get("type", "cosine")
+        if stype == "onecycle":
+            scheduler = torch.optim.lr_scheduler.OneCycleLR(
+                opt, max_lr=lr, epochs=epochs,
+                steps_per_epoch=len(train_loader),
+                pct_start=float(lr_schedule.get("pct_start", 0.1)),
+                anneal_strategy="cos",
+                div_factor=float(lr_schedule.get("div_factor", 10.0)),
+                final_div_factor=float(lr_schedule.get("final_div_factor", 1e4)),
+            )
+        elif stype == "cosine":
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt, T_max=epochs,
+                eta_min=float(lr_schedule.get("eta_min", 1e-6)),
+            )
+        elif stype == "reduce_on_plateau":
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                opt, mode="max", patience=int(lr_schedule.get("patience", 5)),
+                factor=float(lr_schedule.get("factor", 0.5)),
+            )
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if _RICH:
@@ -221,9 +278,12 @@ def main(argv=None):
                 tr_task = batch_prog.add_task(
                     f"[cyan]train ep {ep}", total=len(train_loader),
                     loss="?.???", acc="?.???")
+                _per_batch = scheduler if isinstance(
+                    scheduler, torch.optim.lr_scheduler.OneCycleLR) else None
                 tr = run_epoch(model, train_loader, opt, device,
-                               loss_spec=loss_terms,
-                               train=True, _progress=batch_prog, _task=tr_task)
+                               loss_spec=loss_terms, train=True,
+                               per_batch_scheduler=_per_batch,
+                               _progress=batch_prog, _task=tr_task)
                 batch_prog.remove_task(tr_task)
                 va_task = batch_prog.add_task(
                     f"[green]val   ep {ep}", total=len(val_loader),
@@ -235,9 +295,18 @@ def main(argv=None):
                 batch_prog.remove_task(va_task)
                 epoch_prog.advance(ep_task)
 
-                saved = va["acc_detect"] > best_val
+                if scheduler is not None and not isinstance(
+                        scheduler, torch.optim.lr_scheduler.OneCycleLR):
+                    if isinstance(scheduler,
+                                  torch.optim.lr_scheduler.ReduceLROnPlateau):
+                        scheduler.step(_score(va, best_metric))
+                    else:
+                        scheduler.step()
+
+                cur_score = _score(va, best_metric)
+                saved = cur_score > best_val
                 if saved:
-                    best_val = va["acc_detect"]
+                    best_val = cur_score
                     best_epoch = ep
                     torch.save({"model": model.state_dict(), "classes": CLASSES,
                                 "T": ds.T, "args": {
@@ -252,8 +321,14 @@ def main(argv=None):
                                     "wst_dim": wst_dim,
                                 },
                                 "best_epoch": best_epoch,
-                                "best_val_acc_detect": best_val}, out)
-                history.append({"epoch": ep, "train": tr, "val": va, "best": saved})
+                                "best_metric": best_metric,
+                                "best_score": best_val,
+                                # legacy field kept so old tools that read
+                                # "best_val_acc_detect" don't crash
+                                "best_val_acc_detect": float(va["acc_detect"]),
+                                "val_metrics": va}, out)
+                history.append({"epoch": ep, "train": tr, "val": va,
+                                "best": saved, "score": cur_score})
 
                 mag_str = (f"  mag_mae [yellow]{tr['mag_mae']:.2f}[/yellow]/"
                            f"[yellow]{va['mag_mae']:.2f}[/yellow]"
@@ -270,43 +345,59 @@ def main(argv=None):
                     f"{mag_str}{saved_str}"
                 )
         console.print(Panel(
-            f"[bold green]Best val acc_detect = {best_val:.3f}[/bold green] "
+            f"[bold green]Best val {best_metric} = {best_val:.3f}[/bold green] "
             f"(epoch {best_epoch})\nModel saved to [bold]{out}[/bold]",
             title="[bold]Done", border_style="green",
         ))
     else:
         for ep in range(1, epochs + 1):
+            _per_batch = scheduler if isinstance(
+                scheduler, torch.optim.lr_scheduler.OneCycleLR) else None
             tr = run_epoch(model, train_loader, opt, device,
-                           loss_spec=loss_terms, train=True)
+                           loss_spec=loss_terms, train=True,
+                           per_batch_scheduler=_per_batch)
             with torch.no_grad():
                 va = run_epoch(model, val_loader, opt, device,
                                loss_spec=loss_terms, train=False)
+            if scheduler is not None and not isinstance(
+                    scheduler, torch.optim.lr_scheduler.OneCycleLR):
+                if isinstance(scheduler,
+                               torch.optim.lr_scheduler.ReduceLROnPlateau):
+                    scheduler.step(_score(va, best_metric))
+                else:
+                    scheduler.step()
             mag_str = (f" mag_mae {tr['mag_mae']:.2f}/{va['mag_mae']:.2f}"
                        if use_mag else "")
             print(f"ep {ep:3d} | train loss {tr['loss']:.3f} "
                   f"acc_cls {tr['acc_class']:.3f} acc_det {tr['acc_detect']:.3f} "
                   f"|| val loss {va['loss']:.3f} acc_cls {va['acc_class']:.3f} "
                   f"acc_det {va['acc_detect']:.3f}{mag_str}")
-            saved = va["acc_detect"] > best_val
+            cur_score = _score(va, best_metric)
+            saved = cur_score > best_val
             if saved:
-                best_val = va["acc_detect"]
+                best_val = cur_score
                 best_epoch = ep
                 torch.save({"model": model.state_dict(), "classes": CLASSES,
                             "T": ds.T, "args": {
                                 "encoder": encoder_name,
                                 "emb_dim": emb_dim, "layers": layers,
+                                "heads": head_specs,
                                 "edge_features": edge_features,
                                 "node_normalizer": node_normalizer,
                                 "loss_terms": loss_terms,
                                 "use_wst": use_wst,
                                 "wst_sampling_rate": wst_sr,
                                 "wst_dim": wst_dim,
-                                "use_mag": use_mag,
                             },
                             "best_epoch": best_epoch,
-                            "best_val_acc_detect": best_val}, out)
-            history.append({"epoch": ep, "train": tr, "val": va, "best": saved})
-        print(f"[done] best val acc_detect={best_val:.3f} -> {out}")
+                            "best_metric": best_metric,
+                            "best_score": best_val,
+                            "best_val_acc_detect": float(va["acc_detect"]),
+                            "val_metrics": va}, out)
+            history.append({"epoch": ep, "train": tr, "val": va,
+                            "best": saved, "score": cur_score})
+        print(f"[done] best val {best_metric}={best_val:.3f} "
+              f"(epoch {best_epoch}) -> {out}")
 
     metadata = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -318,6 +409,11 @@ def main(argv=None):
         "train_size": len(train_loader.dataset),
         "val_size": len(val_loader.dataset),
         "best_epoch": best_epoch,
+        "best_metric": best_metric,
+        "best_score": best_val,
+        # legacy key kept so existing log-readers don't break; value matches
+        # best_score when best_metric == acc_detect, otherwise it's still the
+        # value of the metric we actually optimised
         "best_val_acc_detect": best_val,
     }
     log_path = save_training_log(out, metadata, history)

@@ -1,0 +1,400 @@
+{
+  "sweep_config": {
+    "out_dir": "./sweeps/phase1",
+    "base_config": "configs/default.yaml",
+    "dataset_dir": "/home/plaumann/slink_qseek/dlf_modelling/dataset_v3",
+    "val_dataset_dir": "/home/plaumann/slink_qseek/dlf_modelling/dataset_v3_val",
+    "epochs": 30,
+    "device": "auto",
+    "seed": 0,
+    "jobs": 4,
+    "target_fpr": 0.01,
+    "objective": "combined",
+    "spotcheck": {
+      "enabled": true,
+      "top_n": 3,
+      "threshold_from_eval": true,
+      "sds_root": "/home/plaumann/slink_qseek/data_copy",
+      "inventory": "/home/plaumann/slink_qseek/metadata2/*.xml",
+      "start": "2018-01-13 04:00:00",
+      "end": "2018-01-13 05:30:00",
+      "target_sps": 40.0,
+      "step_s": 15.0,
+      "knn_k": 10,
+      "catalogs": [
+        "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat",
+        "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+      ],
+      "match_tol_s": 30.0
+    }
+  },
+  "objective": "combined",
+  "n_trials": 8,
+  "results": [
+    {
+      "name": "000_baseline",
+      "trial_dir": "./sweeps/phase1/000_baseline",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": {
+        "best_epoch": 19,
+        "best_metric": "combined",
+        "best_score": 0.9109897610921502,
+        "n_params": 148070,
+        "best_val": {
+          "loss": 0.30933417228301635,
+          "acc_class": 0.8887372013651877,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.30132320887399616,
+          "loss_p_onset_mse": 0.040054824490596004,
+          "loss_cls": 0.30132320887399616,
+          "loss_aux": 0.040054824490596004,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 30
+      },
+      "evaluation": {
+        "threshold": 1.0,
+        "average_precision": 0.7883992631163567,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.9855282199710564,
+          "LF": 0.7696476964769647,
+          "DLF": 0.9455445544554455,
+          "HYBRID": 0.6858108108108109
+        },
+        "detection_at_threshold": {
+          "recall": 0.753822629969419,
+          "precision": 0.8715380082498527,
+          "fpr": 0.109,
+          "tp": 1479,
+          "fp": 218,
+          "fn": 483,
+          "tn": 1782
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "001_coh",
+      "trial_dir": "./sweeps/phase1/001_coh",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": {
+        "best_epoch": 17,
+        "best_metric": "combined",
+        "best_score": 0.9268259385665529,
+        "n_params": 148838,
+        "best_val": {
+          "loss": 0.2419042983763047,
+          "acc_class": 0.9085324232081912,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.2339172647471314,
+          "loss_p_onset_mse": 0.03993516969701129,
+          "loss_cls": 0.2339172647471314,
+          "loss_aux": 0.03993516969701129,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 30
+      },
+      "evaluation": {
+        "threshold": 0.9999993443489075,
+        "average_precision": 0.9967760177809495,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.9768451519536903,
+          "LF": 0.8292682926829268,
+          "DLF": 0.9521452145214522,
+          "HYBRID": 0.7364864864864865
+        },
+        "detection_at_threshold": {
+          "recall": 0.9673802242609582,
+          "precision": 0.9880270692347736,
+          "fpr": 0.0115,
+          "tp": 1898,
+          "fp": 23,
+          "fn": 64,
+          "tn": 1977
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "010_wst",
+      "trial_dir": "./sweeps/phase1/010_wst",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": {
+        "best_epoch": 27,
+        "best_metric": "combined",
+        "best_score": 0.9098976109215018,
+        "n_params": 501646,
+        "best_val": {
+          "loss": 0.3323452734296232,
+          "acc_class": 0.8873720136518771,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.324370075614786,
+          "loss_p_onset_mse": 0.03987598978618713,
+          "loss_cls": 0.324370075614786,
+          "loss_aux": 0.03987598978618713,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 30
+      },
+      "evaluation": {
+        "threshold": 1.0,
+        "average_precision": 0.40876539702129217,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.9652677279305355,
+          "LF": 0.8590785907859079,
+          "DLF": 0.8861386138613861,
+          "HYBRID": 0.6790540540540541
+        },
+        "detection_at_threshold": {
+          "recall": 0.9480122324159022,
+          "precision": 0.5828893763710435,
+          "fpr": 0.6655,
+          "tp": 1860,
+          "fp": 1331,
+          "fn": 102,
+          "tn": 669
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "011_coh_wst",
+      "trial_dir": "./sweeps/phase1/011_coh_wst",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": null,
+      "evaluation": {
+        "threshold": 0.9999873638153076,
+        "average_precision": 0.7193208621769851,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.9088277858176556,
+          "LF": 0.8401084010840109,
+          "DLF": 0.8564356435643564,
+          "HYBRID": 0.21283783783783783
+        },
+        "detection_at_threshold": {
+          "recall": 0.3440366972477064,
+          "precision": 0.9698275862068966,
+          "fpr": 0.0105,
+          "tp": 675,
+          "fp": 21,
+          "fn": 1287,
+          "tn": 1979
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "100_mag",
+      "trial_dir": "./sweeps/phase1/100_mag",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": {
+        "best_epoch": 27,
+        "best_metric": "combined",
+        "best_score": 0.9000682593856657,
+        "n_params": 156584,
+        "best_val": {
+          "loss": 0.06697389644160612,
+          "acc_class": 0.875085324232082,
+          "acc_detect": 1.0,
+          "mag_mae": 0.2786130277776881,
+          "loss_cross_entropy": 0.3795145580386139,
+          "loss_p_onset_mse": 0.03970145490084085,
+          "loss_magnitude_nll": -0.6409619087652135,
+          "loss_cls": 0.3795145580386139,
+          "loss_aux": 0.03970145490084085,
+          "loss_mag": -0.6409619087652135
+        },
+        "n_epochs_trained": 30
+      },
+      "evaluation": {
+        "threshold": 1.0,
+        "average_precision": 0.4000092735323743,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.975397973950796,
+          "LF": 0.8102981029810298,
+          "DLF": 0.9108910891089109,
+          "HYBRID": 0.668918918918919
+        },
+        "detection_at_threshold": {
+          "recall": 0.7895005096839959,
+          "precision": 0.517195325542571,
+          "fpr": 0.723,
+          "tp": 1549,
+          "fp": 1446,
+          "fn": 413,
+          "tn": 554
+        },
+        "magnitude": {
+          "n": 1962,
+          "mae": 0.2749728819550848,
+          "bias": -0.16259366729491423,
+          "std": 0.2955566349162507,
+          "coverage_1sigma": 0.6253822629969419,
+          "mean_pred_sigma": 0.3158511477356414
+        }
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "101_coh_mag",
+      "trial_dir": "./sweeps/phase1/101_coh_mag",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": null,
+      "evaluation": {
+        "threshold": 0.9999858152866363,
+        "average_precision": 0.9619415121289326,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.7539797395079595,
+          "LF": 0.986449864498645,
+          "DLF": 0.6237623762376238,
+          "HYBRID": 0.20945945945945946
+        },
+        "detection_at_threshold": {
+          "recall": 0.8144750254841998,
+          "precision": 0.9876390605686032,
+          "fpr": 0.01,
+          "tp": 1598,
+          "fp": 20,
+          "fn": 364,
+          "tn": 1980
+        },
+        "magnitude": {
+          "n": 1962,
+          "mae": 0.3861895301058854,
+          "bias": -0.1798507998064711,
+          "std": 0.45265824319015924,
+          "coverage_1sigma": 0.7543323139653415,
+          "mean_pred_sigma": 0.5438097064496302
+        }
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "110_wst_mag",
+      "trial_dir": "./sweeps/phase1/110_wst_mag",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": {
+        "best_epoch": 11,
+        "best_metric": "combined",
+        "best_score": 0.8902389078498294,
+        "n_params": 510160,
+        "best_val": {
+          "loss": -0.061508747497923136,
+          "acc_class": 0.8627986348122867,
+          "acc_detect": 1.0,
+          "mag_mae": 0.23133709097071312,
+          "loss_cross_entropy": 0.34713939194386323,
+          "loss_p_onset_mse": 0.03988752397152344,
+          "loss_magnitude_nll": -0.8332512885637251,
+          "loss_cls": 0.34713939194386323,
+          "loss_aux": 0.03988752397152344,
+          "loss_mag": -0.8332512885637251
+        },
+        "n_epochs_trained": 30
+      },
+      "evaluation": {
+        "threshold": 0.9999991655349731,
+        "average_precision": 0.9642960741623364,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.9652677279305355,
+          "LF": 0.6964769647696477,
+          "DLF": 0.9141914191419142,
+          "HYBRID": 0.6959459459459459
+        },
+        "detection_at_threshold": {
+          "recall": 0.836901121304791,
+          "precision": 0.9867788461538461,
+          "fpr": 0.011,
+          "tp": 1642,
+          "fp": 22,
+          "fn": 320,
+          "tn": 1978
+        },
+        "magnitude": {
+          "n": 1962,
+          "mae": 0.23056131236660546,
+          "bias": 0.050986079560596566,
+          "std": 0.3063135748433571,
+          "coverage_1sigma": 0.7089704383282365,
+          "mean_pred_sigma": 0.2930548839749546
+        }
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "111_coh_wst_mag",
+      "trial_dir": "./sweeps/phase1/111_coh_wst_mag",
+      "status": "skipped (resumed)",
+      "elapsed_s": 0.0,
+      "training": {
+        "best_epoch": 14,
+        "best_metric": "combined",
+        "best_score": 0.9088054607508533,
+        "n_params": 510928,
+        "best_val": {
+          "loss": 0.1488709531139595,
+          "acc_class": 0.8860068259385665,
+          "acc_detect": 1.0,
+          "mag_mae": 0.20806942694016284,
+          "loss_cross_entropy": 0.3387328556169829,
+          "loss_p_onset_mse": 0.04018034469654129,
+          "loss_magnitude_nll": -0.39579594009158553,
+          "loss_cls": 0.3387328556169829,
+          "loss_aux": 0.04018034469654129,
+          "loss_mag": -0.39579594009158553
+        },
+        "n_epochs_trained": 30
+      },
+      "evaluation": {
+        "threshold": 0.9999984508752823,
+        "average_precision": 0.9955900501462694,
+        "per_class_recall": {
+          "NOISE": 0.0,
+          "VT": 0.9739507959479016,
+          "LF": 0.8807588075880759,
+          "DLF": 0.9092409240924092,
+          "HYBRID": 0.6182432432432432
+        },
+        "detection_at_threshold": {
+          "recall": 0.954638124362895,
+          "precision": 0.9894347596407819,
+          "fpr": 0.01,
+          "tp": 1873,
+          "fp": 20,
+          "fn": 89,
+          "tn": 1980
+        },
+        "magnitude": {
+          "n": 1962,
+          "mae": 0.1980927543519712,
+          "bias": -0.007548584895999473,
+          "std": 0.27494668900163266,
+          "coverage_1sigma": 0.6406727828746177,
+          "mean_pred_sigma": 0.21443724959222912
+        }
+      },
+      "spotcheck": null
+    }
+  ]
+}

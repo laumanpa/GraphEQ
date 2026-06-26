@@ -23,6 +23,7 @@ def run_epoch(model, loader, optimizer, device: str,
               # backward-compat kwargs kept so old call sites don't break
               aux_weight: float = 0.0, mag_weight: float = 0.0,
               train: bool = True,
+              per_batch_scheduler=None,
               _progress=None, _task=None) -> Dict:
     """Run one training or validation epoch.
 
@@ -58,7 +59,8 @@ def run_epoch(model, loader, optimizer, device: str,
         loss = torch.tensor(0.0, device=device)
         for spec in loss_spec:
             fn = _reg.lookup("loss", spec["name"])
-            term = fn(outputs, b)
+            extra = {k: v for k, v in spec.items() if k not in ("name", "weight")}
+            term = fn(outputs, b, **extra)
             loss = loss + spec["weight"] * term
             term_totals[spec["name"]] += float(term.detach()) * b["num_graphs"]
 
@@ -66,6 +68,8 @@ def run_epoch(model, loader, optimizer, device: str,
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+            if per_batch_scheduler is not None:
+                per_batch_scheduler.step()
 
         logits = outputs["logits"]
         mag_pred = outputs.get("mag_pred")

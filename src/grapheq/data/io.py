@@ -97,30 +97,45 @@ def _build_one_cached(args: Tuple) -> Optional["Graph"]:
 # Graph construction
 # ---------------------------------------------------------------------------
 
-def build_graph(npz_path: str, label: dict, T: int,
-                edge_features: Optional[List[str]] = None,
-                node_normalizer: str = DEFAULT_NODE_NORMALIZER,
-                # backward compat
-                use_coherence: bool = False) -> Optional[Graph]:
-    """Load one event .npz + catalog label and return a Graph or None.
+def build_graph_from_arrays(
+        data: np.ndarray,
+        codes: List[str],
+        dt: float,
+        label: dict,
+        T: int,
+        edge_features: Optional[List[str]] = None,
+        node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+        use_coherence: bool = False) -> Optional[Graph]:
+    """Build a Graph from in-memory waveform arrays.
+
+    This is the array-level core used by both ``build_graph`` (which loads
+    from an .npz file) and the inference pipeline (which streams waveforms
+    from an SDS archive).  Keeping it in one place ensures that training,
+    evaluation, and inference all see identical graph construction.
 
     Parameters
     ----------
+    data
+        ``(n_channels, n_samples)`` float32 waveform stack.
+    codes
+        Length-``n_channels`` list of ``"<net>.<sta>..<cha>"`` strings.
+    dt
+        Sampling interval in seconds.
+    label
+        Event metadata dict.  For inference, a minimal label is sufficient:
+        ``{"stations": [{"sta": ..., "lat": ..., "lon": ..., "dist_m": ...}],
+        "event_class": "NOISE"}``.  P-onset and magnitude fields are
+        optional; missing values become NaN/False side channels.
+    T
+        Window length in samples (waveforms are zero-padded / cropped to T).
     edge_features
-        Ordered list of registered edge-feature names.  Each contributes
-        ``registry.dim_of("edge_feature", name)`` floats to every edge.
-        If None, falls back to ``use_coherence`` for backward compatibility.
-    node_normalizer
-        Name of the registered node normaliser (default: ``"waveform_mad"``).
+        Ordered list of registered edge-feature names; defaults to
+        ``DEFAULT_EDGE_FEATURES`` (or ``["geodesic", "coherence_cc"]`` for
+        the backward-compat ``use_coherence`` flag).
     """
     if edge_features is None:
         edge_features = (["geodesic", "coherence_cc"] if use_coherence
                          else DEFAULT_EDGE_FEATURES)
-
-    z = np.load(npz_path, allow_pickle=True)
-    data = z["data"].astype(np.float32)
-    codes = [str(c) for c in z["channel_codes"]]
-    dt = float(z["dt"])
 
     by_sta = group_by_station(data, codes)
     stations_meta = {s["sta"]: s for s in label.get("stations", [])}
@@ -128,6 +143,9 @@ def build_graph(npz_path: str, label: dict, T: int,
     if len(stas) < 2:
         return None
 
+    # Deterministic station shuffling per event so the model never sees a
+    # fixed station order.  In inference (no event_id), the same shuffle
+    # would not matter, but we keep the code path identical.
     rng_local = np.random.default_rng(
         abs(hash(label.get("event_id", ""))) % (2**32))
     rng_local.shuffle(stas)
@@ -143,7 +161,6 @@ def build_graph(npz_path: str, label: dict, T: int,
         sigmas.append(sig)
     x = torch.from_numpy(np.stack(xs_norm, axis=0)).float()  # (N, 3, T)
 
-    # Build edges: fully connected without self-loops.
     edge_fns = [_reg.lookup("edge_feature", name) for name in edge_features]
     src, dst, eattr = [], [], []
     for i in range(len(stas)):
@@ -199,7 +216,34 @@ def build_graph(npz_path: str, label: dict, T: int,
 
     return Graph(x=x, edge_index=edge_index, edge_attr=edge_attr, y=y,
                  node_p=node_p, node_mask=node_mask,
-                 node_amp=node_amp, mag=mag_val, mag_valid=mag_valid)
+                 node_amp=node_amp, mag=mag_val, mag_valid=mag_valid), stas
+
+
+def build_graph(npz_path: str, label: dict, T: int,
+                edge_features: Optional[List[str]] = None,
+                node_normalizer: str = DEFAULT_NODE_NORMALIZER,
+                # backward compat
+                use_coherence: bool = False) -> Optional[Graph]:
+    """Load one event .npz + catalog label and return a Graph or None.
+
+    Thin wrapper around ``build_graph_from_arrays``: handles disk I/O,
+    then delegates to the array-based core so training, evaluation, and
+    inference use identical graph construction.
+    """
+    z = np.load(npz_path, allow_pickle=True)
+    data = z["data"].astype(np.float32)
+    codes = [str(c) for c in z["channel_codes"]]
+    dt = float(z["dt"])
+
+    result = build_graph_from_arrays(
+        data, codes, dt, label, T,
+        edge_features=edge_features,
+        node_normalizer=node_normalizer,
+        use_coherence=use_coherence)
+    if result is None:
+        return None
+    graph, _stas = result
+    return graph
 
 
 def _eid_from_path(p: str) -> str:

@@ -1,0 +1,203 @@
+"""Catalog I/O and detection-vs-catalog comparison.
+
+Supports four catalog formats:
+
+  * **QuakeML** / ObsPy events  (``.xml``, ``.qml``, ``.quakeml``)
+  * **DLF .dat** (Hensch et al. — tab-separated, no header,
+    cols ``YYYYMMDD HHMM`` plus location/magnitude)
+  * **CSV / TSV** with a recognised time column header
+    (covers the QSeek catalog format)
+  * **JSON / JSONL** with one event per object/line
+
+The catalog spec passed on the CLI is ``name:path`` or ``name:path:timecol``.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+from typing import Any, Dict, List, Tuple
+
+# Time column names tried in order for CSV/TSV/JSON catalogs.
+TIME_COL_CANDIDATES = ["time", "origin_time", "datetime", "t0", "starttime",
+                       "otime", "Time", "OriginTime"]
+
+
+def parse_time(s: str) -> float:
+    """Parse a timestamp string into a POSIX float (UTC).
+
+    Robust to two common formats:
+      * ObsPy UTCDateTime / ISO 8601 without timezone
+      * Python ``datetime.fromisoformat`` strings with ``+HH:MM`` offset
+        (e.g. the QSeek/DLF format ``"2018-01-01 18:52:00.240000+00:00"``)
+    """
+    from obspy import UTCDateTime
+    from datetime import datetime as _dt
+    s = str(s).strip()
+    try:
+        return float(UTCDateTime(s))
+    except Exception:
+        pass
+    try:
+        dt = _dt.fromisoformat(s)
+        if dt.tzinfo is not None:
+            import datetime as _datetime
+            dt = dt.astimezone(_datetime.timezone.utc).replace(tzinfo=None)
+        return float(UTCDateTime(dt))
+    except Exception:
+        pass
+    raise ValueError(f"unparsable time string: {s!r}")
+
+
+def load_catalog(spec: str) -> Tuple[str, List[float]]:
+    """Load a catalog from ``name:path`` or ``name:path:timecol``.
+
+    Returns ``(name, sorted_epoch_times)``.
+    """
+    parts = spec.split(":", 2)
+    if len(parts) < 2:
+        raise SystemExit(f"Catalog spec invalid: {spec!r} (expected name:path)")
+    name, path = parts[0], parts[1]
+    timecol = parts[2] if len(parts) > 2 else None
+    ext = os.path.splitext(path)[1].lower()
+    times: List[float] = []
+
+    if ext in (".xml", ".qml", ".quakeml"):
+        from obspy import read_events
+        cat = read_events(path)
+        for ev in cat:
+            o = ev.preferred_origin() or (ev.origins[0] if ev.origins else None)
+            if o is not None and o.time is not None:
+                times.append(float(o.time))
+
+    elif ext == ".dat":
+        # DLF catalog (Hensch et al.): tab-separated, NO header.
+        # col 0: YYYYMMDD   col 1: HHMM (or HMM if hour < 10)
+        # Some rows use whitespace inside the date field instead of a tab.
+        from obspy import UTCDateTime as _UTC
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            for lineno, line in enumerate(fh, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                cols = [c.strip() for c in line.split("\t")]
+                if len(cols) < 2:
+                    continue
+                date_s = cols[0].strip()
+                time_s = cols[1].strip().zfill(4)
+                if len(date_s) > 8:
+                    parts2 = date_s.split()
+                    if len(parts2) >= 2:
+                        date_s, time_s = parts2[0], parts2[1].zfill(4)
+                    else:
+                        date_s = date_s[:8]
+                if len(date_s) != 8 or not date_s.isdigit():
+                    print(f"[warn] DLF .dat line {lineno}: unknown date "
+                          f"format {date_s!r} -- skipped")
+                    continue
+                try:
+                    t = _UTC(int(date_s[:4]), int(date_s[4:6]),
+                              int(date_s[6:8]),
+                              int(time_s[:2]), int(time_s[2:4]), 0)
+                    times.append(float(t))
+                except Exception as e:
+                    print(f"[warn] DLF .dat line {lineno}: {e}")
+
+    elif ext in (".json", ".jsonl"):
+        with open(path) as fh:
+            txt = fh.read().strip()
+        rows = ([json.loads(line) for line in txt.splitlines() if line.strip()]
+                if ext == ".jsonl" else json.loads(txt))
+        if isinstance(rows, dict):
+            rows = rows.get("events", rows.get("detections", []))
+        for r in rows:
+            tc = timecol or next((c for c in TIME_COL_CANDIDATES if c in r), None)
+            if tc and r.get(tc) is not None:
+                try:
+                    times.append(parse_time(r[tc]))
+                except ValueError as e:
+                    print(f"[warn] {e}")
+
+    else:
+        # CSV/TSV: auto-detect delimiter and time column.
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            sample = fh.read(4096)
+            fh.seek(0)
+            delim = ("\t" if ("\t" in sample
+                              and sample.count("\t") > sample.count(","))
+                     else ",")
+            reader = csv.DictReader(fh, delimiter=delim)
+            cols = [c.strip() for c in (reader.fieldnames or [])]
+            tc = timecol or next((c for c in TIME_COL_CANDIDATES if c in cols), None)
+            if tc is None:
+                raise SystemExit(
+                    f"No time column found in {path!r}.\n"
+                    f"  Available columns: {cols}\n"
+                    f"  Hint: --catalog name:path:column")
+            for row in reader:
+                v = (row.get(tc) or "").strip()
+                if not v:
+                    continue
+                try:
+                    times.append(parse_time(v))
+                except ValueError as e:
+                    print(f"[warn] row skipped: {e}")
+
+    times.sort()
+    print(f"[cat] {name}: {len(times)} events from {os.path.basename(path)}")
+    return name, times
+
+
+def compare_to_catalogs(detections_merged: List[Dict[str, Any]],
+                        catalogs: List[Tuple[str, List[float]]],
+                        tol: float
+                        ) -> Dict[str, Any]:
+    """Compute per-catalog recall, missed catalog events, and new candidates.
+
+    A detection matches a catalog event if their origin times are within
+    ``tol`` seconds.  Detections that don't match any catalog are reported
+    as candidates -- the scientific output of the pipeline.
+    """
+    from obspy import UTCDateTime
+    det_times = sorted(d["time"] for d in detections_merged)
+    report: Dict[str, Any] = {
+        "n_detections": len(detections_merged),
+        "tol_s": tol, "catalogs": {},
+    }
+
+    matched_det_global = set()
+    for name, cat_times in catalogs:
+        matched_cat, missed = 0, []
+        for ct in cat_times:
+            hit = False
+            for j, dt in enumerate(det_times):
+                if abs(dt - ct) <= tol:
+                    hit = True
+                    matched_det_global.add(j)
+                if dt - ct > tol:
+                    break
+            if hit:
+                matched_cat += 1
+            else:
+                missed.append(str(UTCDateTime(ct)))
+        recall = matched_cat / max(len(cat_times), 1)
+        report["catalogs"][name] = {
+            "n_events": len(cat_times),
+            "recalled": matched_cat,
+            "recall": recall,
+            "missed_times": missed[:200],
+        }
+        print(f"[cmp] {name}: recall {recall:.3f} "
+              f"({matched_cat}/{len(cat_times)})")
+
+    sorted_det = sorted(detections_merged, key=lambda x: x["time"])
+    new = [d for j, d in enumerate(sorted_det) if j not in matched_det_global]
+    report["n_new_candidates"] = len(new)
+    report["new_candidates"] = [
+        {"time": str(UTCDateTime(d["time"])), "p_event": d["p_event"],
+         "class": d["class"], "n_stations": len(d["stations"]),
+         "magnitude": d.get("magnitude"),
+         "magnitude_sigma": d.get("magnitude_sigma")}
+        for d in sorted(new, key=lambda x: -x["p_event"])[:500]]
+    print(f"[cmp] NEW candidates (no catalog match): {len(new)}")
+    return report

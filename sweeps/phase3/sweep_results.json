@@ -1,0 +1,565 @@
+{
+  "sweep_config": {
+    "out_dir": "./sweeps/phase3",
+    "base_config": "configs/default.yaml",
+    "dataset_dir": "/home/plaumann/slink_qseek/dlf_modelling/dataset_v4",
+    "val_dataset_dir": "/home/plaumann/slink_qseek/dlf_modelling/dataset_v4_val",
+    "epochs": 60,
+    "device": "auto",
+    "seed": 42,
+    "jobs": 4,
+    "target_fpr": 0.01,
+    "objective": "combined",
+    "spotcheck": {
+      "enabled": true,
+      "top_n": 3,
+      "threshold_from_eval": true,
+      "sds_root": "/home/plaumann/slink_qseek/data_copy",
+      "inventory": "/home/plaumann/slink_qseek/metadata2/*.xml",
+      "start": "2018-01-13T04:00:00",
+      "end": "2018-01-13T05:30:00",
+      "target_sps": 40.0,
+      "step_s": 15.0,
+      "knn_k": 10,
+      "catalogs": [
+        "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat",
+        "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+      ],
+      "match_tol_s": 30.0
+    }
+  },
+  "objective": "combined",
+  "n_trials": 12,
+  "results": [
+    {
+      "name": "p3_00_e64_L3_onecycle_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_00_e64_L3_onecycle_pw0.2",
+      "status": "ok",
+      "elapsed_s": 580.9374449253082,
+      "training": null,
+      "evaluation": {
+        "threshold": 0.000717005729675293,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.8827785817655571,
+          "LF": 0.8997289972899729,
+          "DLF": 0.6485148514851485,
+          "HYBRID": 0.34797297297297297
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_01_e64_L3_onecycle_lr2e-3_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_01_e64_L3_onecycle_lr2e-3_pw0.2",
+      "status": "ok",
+      "elapsed_s": 623.394641160965,
+      "training": null,
+      "evaluation": {
+        "threshold": 0.0008644419908523555,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.8567293777134588,
+          "LF": 0.9132791327913279,
+          "DLF": 0.6765676567656765,
+          "HYBRID": 0.19256756756756757
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_02_e64_L3_onecycle_hybw2",
+      "trial_dir": "./sweeps/phase3/p3_02_e64_L3_onecycle_hybw2",
+      "status": "ok",
+      "elapsed_s": 624.07763504982,
+      "training": null,
+      "evaluation": {
+        "threshold": 0.0002450931072235107,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9175108538350217,
+          "LF": 0.8265582655826558,
+          "DLF": 0.7343234323432343,
+          "HYBRID": 0.6824324324324325
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_03_e64_L3_onecycle_hybw3",
+      "trial_dir": "./sweeps/phase3/p3_03_e64_L3_onecycle_hybw3",
+      "status": "ok",
+      "elapsed_s": 623.7260098457336,
+      "training": null,
+      "evaluation": {
+        "threshold": 0.0015675085783004752,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9030390738060782,
+          "LF": 0.8861788617886179,
+          "DLF": 0.33003300330033003,
+          "HYBRID": 0.6081081081081081
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_04_e64_L3_onecycle_focal",
+      "trial_dir": "./sweeps/phase3/p3_04_e64_L3_onecycle_focal",
+      "status": "ok",
+      "elapsed_s": 29502.624099254608,
+      "training": {
+        "best_epoch": 52,
+        "best_metric": "combined",
+        "best_score": 0.9456063618290258,
+        "n_params": 148838,
+        "best_val": {
+          "loss": 0.09561077338785941,
+          "acc_class": 0.9320079522862823,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_focal": 0.08746114910175658,
+          "loss_p_onset_mse": 0.040748121030998986,
+          "loss_cls": 0.0,
+          "loss_aux": 0.040748121030998986,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 0.001299120187759399,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9782923299565847,
+          "LF": 0.8807588075880759,
+          "DLF": 0.8877887788778878,
+          "HYBRID": 0.7635135135135135
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_05_e64_L3_onecycle_focal_hybw2",
+      "trial_dir": "./sweeps/phase3/p3_05_e64_L3_onecycle_focal_hybw2",
+      "status": "ok",
+      "elapsed_s": 29290.54323911667,
+      "training": {
+        "best_epoch": 1,
+        "best_metric": "combined",
+        "best_score": 0.42544731610337977,
+        "n_params": 148838,
+        "best_val": {
+          "loss": NaN,
+          "acc_class": 0.4254473161033797,
+          "acc_detect": 0.4254473161033797,
+          "mag_mae": NaN,
+          "loss_focal": NaN,
+          "loss_weighted_cross_entropy": NaN,
+          "loss_p_onset_mse": NaN,
+          "loss_cls": 0.0,
+          "loss_aux": NaN,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": NaN,
+        "average_precision": 0.3754176140167569,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.0,
+          "LF": 0.0,
+          "DLF": 0.0,
+          "HYBRID": 0.0
+        },
+        "detection_at_threshold": {
+          "recall": 0.0,
+          "precision": 0.0,
+          "fpr": 0.0,
+          "tp": 0,
+          "fp": 0,
+          "fn": 1962,
+          "tn": 1500
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_06_e80_L3_onecycle_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_06_e80_L3_onecycle_pw0.2",
+      "status": "ok",
+      "elapsed_s": 29253.794949531555,
+      "training": {
+        "best_epoch": 51,
+        "best_metric": "combined",
+        "best_score": 0.9462425447316105,
+        "n_params": 201062,
+        "best_val": {
+          "loss": 0.25039976525637014,
+          "acc_class": 0.932803180914513,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.24227124195458166,
+          "loss_p_onset_mse": 0.040642616807466475,
+          "loss_cls": 0.24227124195458166,
+          "loss_aux": 0.040642616807466475,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 1.2040138244628798e-07,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9580318379160637,
+          "LF": 0.9024390243902439,
+          "DLF": 0.905940594059406,
+          "HYBRID": 0.7398648648648649
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_07_e64_L4_onecycle_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_07_e64_L4_onecycle_pw0.2",
+      "status": "ok",
+      "elapsed_s": 29452.356419563293,
+      "training": {
+        "best_epoch": 48,
+        "best_metric": "combined",
+        "best_score": 0.9471968190854871,
+        "n_params": 174246,
+        "best_val": {
+          "loss": 0.23334292999429862,
+          "acc_class": 0.9339960238568589,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.22527222322668736,
+          "loss_p_onset_mse": 0.04035352830651029,
+          "loss_cls": 0.22527222322668736,
+          "loss_aux": 0.04035352830651029,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 3.362417221069335e-05,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9609261939218524,
+          "LF": 0.8861788617886179,
+          "DLF": 0.8877887788778878,
+          "HYBRID": 0.7195945945945946
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": {
+        "n_detections": 16,
+        "catalogs": {
+          "dlf": {
+            "recall": 0.0,
+            "recalled": 0,
+            "n_events": 148
+          },
+          "qseek": {
+            "recall": 7.400281210686006e-05,
+            "recalled": 1,
+            "n_events": 13513
+          }
+        },
+        "n_new_candidates": 15
+      }
+    },
+    {
+      "name": "p3_08_e64_L3_cosine_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_08_e64_L3_cosine_pw0.2",
+      "status": "ok",
+      "elapsed_s": 24611.715772151947,
+      "training": {
+        "best_epoch": 28,
+        "best_metric": "combined",
+        "best_score": 0.9372564612326044,
+        "n_params": 148838,
+        "best_val": {
+          "loss": 0.21487218058644006,
+          "acc_class": 0.9216699801192842,
+          "acc_detect": 0.9996023856858847,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.20677169244481847,
+          "loss_p_onset_mse": 0.0405024414271057,
+          "loss_cls": 0.20677169244481847,
+          "loss_aux": 0.0405024414271057,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 1.0728836059570312e-06,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9580318379160637,
+          "LF": 0.8672086720867209,
+          "DLF": 0.8696369636963697,
+          "HYBRID": 0.6486486486486487
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.9914098029307731,
+          "fpr": 0.011333333333333334,
+          "tp": 1962,
+          "fp": 17,
+          "fn": 0,
+          "tn": 1483
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_09_e64_L3_plateau_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_09_e64_L3_plateau_pw0.2",
+      "status": "ok",
+      "elapsed_s": 28928.519343852997,
+      "training": {
+        "best_epoch": 46,
+        "best_metric": "combined",
+        "best_score": 0.9481510934393638,
+        "n_params": 148838,
+        "best_val": {
+          "loss": 0.19440163994544957,
+          "acc_class": 0.9351888667992048,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.18629707288644523,
+          "loss_p_onset_mse": 0.04052283833355126,
+          "loss_cls": 0.18629707288644523,
+          "loss_aux": 0.04052283833355126,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 2.743959426879881e-05,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9638205499276411,
+          "LF": 0.8753387533875339,
+          "DLF": 0.8762376237623762,
+          "HYBRID": 0.7702702702702703
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": {
+        "n_detections": 1,
+        "catalogs": {
+          "dlf": {
+            "recall": 0.0,
+            "recalled": 0,
+            "n_events": 148
+          },
+          "qseek": {
+            "recall": 0.0,
+            "recalled": 0,
+            "n_events": 13513
+          }
+        },
+        "n_new_candidates": 1
+      }
+    },
+    {
+      "name": "p3_10_e64_L3_fixlr_pw0.2",
+      "trial_dir": "./sweeps/phase3/p3_10_e64_L3_fixlr_pw0.2",
+      "status": "ok",
+      "elapsed_s": 28806.80570101738,
+      "training": {
+        "best_epoch": 53,
+        "best_metric": "combined",
+        "best_score": 0.9446520874751492,
+        "n_params": 148838,
+        "best_val": {
+          "loss": 0.208540835546674,
+          "acc_class": 0.9308151093439364,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_cross_entropy": 0.20037005328787139,
+          "loss_p_onset_mse": 0.04085390908610276,
+          "loss_cls": 0.20037005328787139,
+          "loss_aux": 0.04085390908610276,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 4.3754577636718746e-05,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9623733719247467,
+          "LF": 0.8672086720867209,
+          "DLF": 0.8547854785478548,
+          "HYBRID": 0.7432432432432432
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": null
+    },
+    {
+      "name": "p3_11_e64_L3_onecycle_hybw2_bs32",
+      "trial_dir": "./sweeps/phase3/p3_11_e64_L3_onecycle_hybw2_bs32",
+      "status": "ok",
+      "elapsed_s": 28795.50323033333,
+      "training": {
+        "best_epoch": 54,
+        "best_metric": "combined",
+        "best_score": 0.9583300198807156,
+        "n_params": 148838,
+        "best_val": {
+          "loss": 0.2816947019746005,
+          "acc_class": 0.9479125248508946,
+          "acc_detect": 1.0,
+          "mag_mae": NaN,
+          "loss_weighted_cross_entropy": 0.2736134992767992,
+          "loss_p_onset_mse": 0.04040601383413282,
+          "loss_cls": 0.0,
+          "loss_aux": 0.04040601383413282,
+          "loss_mag": 0.0
+        },
+        "n_epochs_trained": 60
+      },
+      "evaluation": {
+        "threshold": 1.0508298873901351e-05,
+        "average_precision": 1.0,
+        "per_class_recall": {
+          "NOISE": 1.0,
+          "VT": 0.9855282199710564,
+          "LF": 0.9051490514905149,
+          "DLF": 0.9026402640264026,
+          "HYBRID": 0.777027027027027
+        },
+        "detection_at_threshold": {
+          "recall": 1.0,
+          "precision": 0.992412746585736,
+          "fpr": 0.01,
+          "tp": 1962,
+          "fp": 15,
+          "fn": 0,
+          "tn": 1485
+        },
+        "magnitude": null
+      },
+      "spotcheck": {
+        "n_detections": 1,
+        "catalogs": {
+          "dlf": {
+            "recall": 0.0,
+            "recalled": 0,
+            "n_events": 148
+          },
+          "qseek": {
+            "recall": 0.0,
+            "recalled": 0,
+            "n_events": 13513
+          }
+        },
+        "n_new_candidates": 1
+      }
+    }
+  ]
+}

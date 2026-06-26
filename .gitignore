@@ -1,0 +1,65 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Packaging / build
+dist/
+build/
+*.egg-info/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing / linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# --- Model checkpoints & training artefacts ---
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Training logs and histories
+*.log
+model_history.json
+
+# --- Sweep run outputs ---
+# Keep: config.yaml, sweep_report.md, sweep_results.json (per-phase summaries)
+# Ignore: per-run artefacts inside each run directory
+sweeps/**/eval/
+sweeps/**/spotcheck/
+sweeps/**/detect.log
+sweeps/**/eval.log
+sweeps/**/train.log
+
+# sweep/ working directory (active run output)
+sweep/
+
+# --- Detection / inference outputs ---
+detections_sections/
+detections.png
+
+# --- Data files (large binaries) ---
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.mseed
+*.miniseed
+
+# --- IDE ---
+.vscode/
+.idea/

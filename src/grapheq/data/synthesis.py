@@ -19,6 +19,25 @@ only as realistic as the parameter ranges chosen here.  This is the
 deliberate domain-randomisation hedge against the (disputed) real source
 physics.
 
+Two further randomised nuisance effects are layered on top of the clean GF
+synthetics, both applied in the frequency domain after Q attenuation:
+
+  * Stochastic coda (Sato & Fehler 2012; Aki & Chouet 1975 single-isotropic-
+    scattering envelope).  Causal, random-phase energy is added after each
+    station's direct arrival, shaped by E(tau) = (1+tau)^-gamma *
+    exp(-pi f tau / Qc), tau = lapse time since the P pick.  g0, Qc, gamma
+    are randomised once per event (shared scattering medium); the noise
+    realisation is independent per station.  See `apply_stochastic_coda`.
+
+  * Per-station site response: a flat broadband gain plus a handful of
+    randomised resonance peaks (impedance-contrast / soil-resonance
+    amplification), independent per station but shared across its Z/N/E
+    components.  See `apply_site_response`.
+
+Both are nuisance parameters in the same spirit as Q randomisation
+(Prop. 4.1): the network must learn to marginalise over them rather than
+use them as spurious class-discriminating features.
+
 Prerequisites
 -------------
   pip install pyrocko numpy
@@ -34,7 +53,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from .stf import sample_stf
-from .noise import RealNoisePool, apply_noise_and_snr
+from .noise import RealNoisePool, apply_noise_and_snr, active_signal_window
 
 KM = 1.0e3
 
@@ -132,6 +151,44 @@ class GenConfig:
     # real snippets.  real_noise_prob controls the mixing ratio.
     real_noise_dir: Optional[str] = None
     real_noise_prob: float = 0.95
+    # Of the events using real noise, the fraction drawn as ONE synchronised
+    # multi-station snapshot (RealNoisePool.sample_synced) instead of
+    # independent per-trace draws. Synced draws also keep a station's Z/N/E
+    # on the same real recording. Without this, event backgrounds have zero
+    # cross-station correlation while NOISE-class graphs (see
+    # generate_real_noise_graphs's correlated_frac) increasingly do too —
+    # matching them keeps "any inter-station correlation" from being a
+    # trivial detect_bce shortcut; the GNN still has to find the
+    # source-consistent moveout on top of it.
+    correlated_noise_prob: float = 0.5
+
+    # Q randomisation (Proposition 4.1 — anelastic attenuation as nuisance parameter).
+    # Co-randomising t* prevents the network from learning to confuse source HF
+    # depletion with path attenuation, forcing it to marginalise over Q.
+    # t* = travel-time / Q_path (typical crustal range: 0.01–0.20 s).
+    apply_q_randomization: bool = True
+    t_star_range: Tuple[float, float] = (0.01, 0.20)
+
+    # Stochastic coda (single-isotropic-scattering approximation; Aki & Chouet
+    # 1975, Sato & Fehler 2012).  Adds causal, randomly-phased scattered-wave
+    # energy after each station's direct arrival, shaped by the envelope
+    # E(tau) = (1+tau)^-gamma * exp(-pi f_ref tau / Qc).  g0 sets the coda-to-
+    # direct peak-amplitude ratio; Qc/gamma are randomised per event (shared
+    # medium across the network); the noise phase is independent per station.
+    apply_stochastic_coda: bool = True
+    coda_g0_range: Tuple[float, float] = (0.10, 0.50)
+    coda_qc_range: Tuple[float, float] = (40.0, 300.0)
+    coda_gamma_range: Tuple[float, float] = (0.5, 1.5)
+
+    # Per-station site response: flat broadband gain + randomised resonance
+    # peaks (impedance-contrast / soil resonance), one realisation per
+    # station shared across its Z/N/E components.
+    apply_site_response: bool = True
+    site_gain_db_range: Tuple[float, float] = (-3.0, 3.0)
+    site_n_peaks_range: Tuple[int, int] = (1, 3)
+    site_peak_freq_range: Tuple[float, float] = (0.5, 15.0)
+    site_peak_q_range: Tuple[float, float] = (2.0, 15.0)
+    site_peak_gain_db_range: Tuple[float, float] = (3.0, 12.0)
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +264,29 @@ def make_targets(gf, od, rng, cfg: GenConfig, store_id: str):
     return targets, meta
 
 
+def make_targets_from_stations(gf, od, cfg: GenConfig, store_id: str,
+                               stations: List[Dict[str, Any]]):
+    """Build explicit targets for a fixed list of (sta, lat, lon) — used when
+    pinning synthesis to real station coordinates instead of drawing a random
+    network (see ``generate_event``'s ``station_overrides``)."""
+    targets, meta = [], []
+    for m in stations:
+        sta, lat, lon = m["sta"], float(m["lat"]), float(m["lon"])
+        north, east = od.latlon_to_ne(cfg.lat0, cfg.lon0, lat, lon)
+        dist = float(np.hypot(north, east))
+        az = float(np.degrees(np.arctan2(east, north)) % 360.0)
+        meta.append({"sta": sta, "lat": lat, "lon": lon,
+                     "dist_m": dist, "az_deg": az})
+        for cha in cfg.channels:
+            targets.append(gf.Target(
+                lat=lat, lon=lon,
+                store_id=store_id,
+                quantity=cfg.quantity,
+                codes=("", sta, "", cha),
+                interpolation="multilinear"))
+    return targets, meta
+
+
 def sum_traces(traces_a, traces_b):
     """Component-wise sum of two trace lists (same nslc, same dt)."""
     idx = {tr.nslc_id: tr for tr in traces_b}
@@ -224,23 +304,142 @@ def sum_traces(traces_a, traces_b):
 # ---------------------------------------------------------------------------
 
 def pick_phase_time(store, depth, dist):
-    """First P and (if available) S arrival relative to source time."""
-    tP = tS = None
-    for key in ("first(p|P)", "p", "P", "begin"):
-        try:
-            tP = store.t(key, (depth, dist))
-            if tP is not None:
-                break
-        except Exception:
-            continue
-    for key in ("first(s|S)", "s", "S"):
-        try:
-            tS = store.t(key, (depth, dist))
-            if tS is not None:
-                break
-        except Exception:
-            continue
+    """Earliest P and S arrival relative to source time.
+
+    Takes the minimum over several candidate phase-definition keys rather
+    than the first that succeeds, because which key resolves depends on how
+    the store was built: stores without on-the-fly travel-time-table support
+    (no `fomosto ttt`) raise NoSuchPhase for generic cake syntax like
+    "first(s|S)"/"s"; stores that only tabulate the turning "S" ray return
+    None for any distance inside the critical distance (i.e. for most local/
+    regional stations). "depth_S" — the direct up-going S leg, the S-wave
+    analogue of how "begin" already combines "p,P" for P — is what actually
+    resolves at short range on stores built with the project's fomosto
+    template; trying it first (with graceful fallbacks for other stores)
+    avoids silently dropping the S pick for the majority of stations.
+    """
+    def earliest(keys):
+        vals = []
+        for key in keys:
+            try:
+                t = store.t(key, (depth, dist))
+            except Exception:
+                continue
+            if t is not None:
+                vals.append(t)
+        return min(vals) if vals else None
+
+    tP = earliest(("begin", "first(p|P)", "p", "P"))
+    tS = earliest(("depth_S", "first(s|S)", "s", "S"))
     return tP, tS
+
+
+# ---------------------------------------------------------------------------
+# Anelastic attenuation (Q randomisation)
+# ---------------------------------------------------------------------------
+
+def apply_q_attenuation(traces, t_star: float, dt: float):
+    """Apply frequency-domain anelastic decay exp(-π f t*) to each trace.
+
+    t_star = t / Q_path (total attenuation operator integral along ray path).
+    Applied in the Fourier domain to avoid time-domain edge artefacts.
+    """
+    for tr in traces:
+        n = len(tr.ydata)
+        spec = np.fft.rfft(tr.ydata.astype(np.float64))
+        freqs = np.fft.rfftfreq(n, d=dt)
+        decay = np.exp(-np.pi * freqs * t_star)
+        tr.set_ydata(np.fft.irfft(spec * decay, n=n).astype(np.float32))
+    return traces
+
+
+# ---------------------------------------------------------------------------
+# Stochastic coda (single-isotropic-scattering envelope)
+# ---------------------------------------------------------------------------
+
+def apply_stochastic_coda(traces, tP_by_sta: Dict[str, Optional[float]],
+                          g0: float, qc: float, gamma: float, f_ref: float, rng):
+    """Add a causal, single-scattering-type coda to each trace.
+
+    Random-phase noise modulated by sqrt of the energy envelope
+
+        E(tau) = (1 + tau)^-gamma * exp(-pi * f_ref * tau / Qc),   tau = t - tP
+
+    (Aki & Chouet 1975 / Sato & Fehler 2012 single-isotropic-scattering form,
+    with the near-source singularity regularised by the "+1" term).  g0, Qc,
+    gamma describe the bulk scattering medium and are shared across the
+    network for one event; the random-phase realisation — and hence the
+    coda waveform itself — is independent per station, approximating
+    uncorrelated scattering paths.
+
+    g0 sets the coda peak amplitude as a fraction of the trace's direct-wave
+    peak amplitude (post Q-attenuation).
+    """
+    for tr in traces:
+        tP = tP_by_sta.get(tr.station)
+        if tP is None:
+            continue
+        n = tr.ydata.size
+        t = tr.tmin + np.arange(n) * tr.deltat
+        tau = np.maximum(t - tP, 0.0)
+        env = np.where(t >= tP,
+                       (1.0 + tau) ** (-gamma) * np.exp(-np.pi * f_ref * tau / max(qc, 1.0)),
+                       0.0)
+        if not np.any(env > 0.0):
+            continue
+        env = env / env.max()
+        noise = rng.standard_normal(n)
+        coda = noise * np.sqrt(env)
+        coda_std = float(np.std(coda))
+        if coda_std < 1e-12:
+            continue
+        direct_peak = float(np.max(np.abs(tr.ydata))) or 1.0
+        coda = coda * (g0 * direct_peak / coda_std)
+        tr.set_ydata((tr.ydata + coda).astype(np.float32))
+    return traces
+
+
+# ---------------------------------------------------------------------------
+# Per-station site response
+# ---------------------------------------------------------------------------
+
+def apply_site_response(traces, rng,
+                        gain_db_range=(-3.0, 3.0),
+                        n_peaks_range=(1, 3),
+                        peak_freq_range=(0.5, 15.0),
+                        peak_q_range=(2.0, 15.0),
+                        peak_gain_db_range=(3.0, 12.0)):
+    """Apply a randomised per-station site-amplification filter.
+
+    Flat broadband gain plus N resonance peaks (Gaussian bumps in log-
+    amplitude, centred at a random frequency with random Q and gain) —
+    approximates near-surface impedance-contrast resonance.  One filter
+    realisation is drawn per station and shared across its Z/N/E components
+    (site response is a property of the local geology, not the component);
+    applied multiplicatively in the Fourier domain.
+    """
+    by_station: Dict[str, list] = {}
+    for tr in traces:
+        by_station.setdefault(tr.station, []).append(tr)
+
+    for sta, sta_traces in by_station.items():
+        gain0_db = rng.uniform(*gain_db_range)
+        n_peaks = int(rng.randint(*n_peaks_range))
+        peaks = [(rng.uniform(*peak_freq_range), rng.uniform(*peak_q_range),
+                 rng.uniform(*peak_gain_db_range)) for _ in range(n_peaks)]
+
+        for tr in sta_traces:
+            n = tr.ydata.size
+            freqs = np.fft.rfftfreq(n, d=tr.deltat)
+            log_amp = np.full_like(freqs, gain0_db / 20.0 * np.log(10.0))
+            for f_peak, q_peak, peak_db in peaks:
+                sigma = max(f_peak / (2.0 * q_peak), 1e-3)
+                log_amp = log_amp + (peak_db / 20.0 * np.log(10.0)) * \
+                    np.exp(-0.5 * ((freqs - f_peak) / sigma) ** 2)
+            gain = np.exp(log_amp)
+            spec = np.fft.rfft(tr.ydata.astype(np.float64))
+            tr.set_ydata(np.fft.irfft(spec * gain, n=n).astype(np.float32))
+    return traces
 
 
 # ---------------------------------------------------------------------------
@@ -263,9 +462,26 @@ def rng_choice(rng, items, weights):
 
 def generate_event(gf, pmt, od, trace, engine, store, store_id,
                    cfg: GenConfig, rng, event_id: str,
-                   noise_pool: Optional[RealNoisePool] = None):
+                   noise_pool: Optional[RealNoisePool] = None,
+                   station_overrides: Optional[List[Dict[str, Any]]] = None,
+                   stf_family: Optional[str] = None):
     """Generate a single synthetic event.  Returns (data, chan_codes, sta_meta, dt, label)
-    or None on failure."""
+    or None on failure.
+
+    station_overrides
+        Optional explicit list of ``{"sta", "lat", "lon"}`` dicts.  When given,
+        these are used verbatim instead of drawing a random network via
+        ``make_targets`` — e.g. to pin synthesis to a real station's exact
+        coordinates for a synthetic-vs-real waveform comparison.  ``cfg.n_stations``
+        / ``cfg.dist_range_m`` are ignored in that case.
+    stf_family
+        Optional registered ``stf`` name (see ``grapheq.registry``).  When
+        given, forces this family with weight 1.0 instead of drawing from
+        ``DEFAULT_STF_MIX[event_class]`` — e.g. for manual STF exploration.
+        The family's own parameters (e.g. ``dlf_fres_hz``, ``dlf_tau_s`` on
+        ``cfg``) are still drawn/sampled as usual; narrow those ranges to a
+        single value (``lo == hi``) for a fully deterministic STF.
+    """
     classes = list(cfg.class_weights.keys())
     weights = np.array([cfg.class_weights[c] for c in classes], float)
     weights /= weights.sum()
@@ -283,8 +499,43 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
                                  clvd_on_t=bool(rng.random() < 0.5))
     mnn, mee, mdd, mne, mnd, med = mt.m6()
 
-    targets, sta_meta = make_targets(gf, od, rng, cfg, store_id)
-    stf, stf_params = sample_stf(gf, rng, ev_class, cfg)
+    if station_overrides is not None:
+        targets, sta_meta = make_targets_from_stations(gf, od, cfg, store_id,
+                                                        station_overrides)
+    else:
+        targets, sta_meta = make_targets(gf, od, rng, cfg, store_id)
+
+    # Phase picks and window placement are computed *before* GF synthesis —
+    # not just for the coda's tP reference, but because they decide each
+    # target's tmin/tmax (see below). Without explicit tmin/tmax, the GF
+    # engine derives the synthesis window from the store's "begin"/"end"
+    # phase shortcuts (typically ~[P-0.5s, 2*P_time]), which is far shorter
+    # than cfg.window_s and silently truncates everything beyond it —
+    # including the S arrival for most stations, and the deliberately
+    # randomised onset_frac placement, which then no longer matches the
+    # actual (truncated) trace length once traces get clipped to the
+    # shortest one across the event in the data-stacking step further down.
+    sta_phase = {}
+    first_p = np.inf
+    for m in sta_meta:
+        d = np.hypot(*od.latlon_to_ne(cfg.lat0, cfg.lon0, m["lat"], m["lon"]))
+        tP, tS = pick_phase_time(store, depth, float(d))
+        sta_phase[m["sta"]] = {"tP": _f(tP), "tS": _f(tS), "dist_m": m["dist_m"]}
+        if tP is not None:
+            first_p = min(first_p, tP)
+    if not np.isfinite(first_p):
+        first_p = 0.0
+
+    onset_frac = rng.uniform(*cfg.onset_frac_range)
+    t_start = first_p - onset_frac * cfg.window_s
+    t_end = t_start + cfg.window_s
+    for tgt in targets:
+        tgt.tmin = float(t_start)
+        tgt.tmax = float(t_end)
+
+    stf, stf_params = sample_stf(
+        gf, rng, ev_class, cfg,
+        mix={stf_family: 1.0} if stf_family else None)
 
     def build_source(m6, stf_, moment_scale=1.0):
         a, b, c, d, e, f = [v * moment_scale for v in m6]
@@ -314,20 +565,36 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
         source_ref = build_source(mt.m6(), stf)
         traces = engine.process(source_ref, targets).pyrocko_traces()
 
-    sta_phase = {}
-    first_p = np.inf
-    for m in sta_meta:
-        d = np.hypot(*od.latlon_to_ne(cfg.lat0, cfg.lon0, m["lat"], m["lon"]))
-        tP, tS = pick_phase_time(store, depth, float(d))
-        sta_phase[m["sta"]] = {"tP": _f(tP), "tS": _f(tS), "dist_m": m["dist_m"]}
-        if tP is not None:
-            first_p = min(first_p, tP)
-    if not np.isfinite(first_p):
-        first_p = 0.0
+    # Q randomisation: co-randomise path attenuation as a nuisance parameter
+    if cfg.apply_q_randomization and traces:
+        t_star = rng.uniform(*cfg.t_star_range)
+        traces = apply_q_attenuation(traces, float(t_star), traces[0].deltat)
+    else:
+        t_star = float("nan")
 
-    onset_frac = rng.uniform(*cfg.onset_frac_range)
-    t_start = first_p - onset_frac * cfg.window_s
-    t_end = t_start + cfg.window_s
+    # Stochastic coda: causal, random-phase scattered energy after each
+    # station's own direct (P) arrival.
+    if cfg.apply_stochastic_coda and traces:
+        coda_g0 = rng.uniform(*cfg.coda_g0_range)
+        coda_qc = rng.uniform(*cfg.coda_qc_range)
+        coda_gamma = rng.uniform(*cfg.coda_gamma_range)
+        f_ref = (float(np.sqrt(max(cfg.bandpass[0], 0.1) * cfg.bandpass[1]))
+                 if cfg.bandpass is not None else 2.0)
+        tP_by_sta = {sta: vals["tP"] for sta, vals in sta_phase.items()}
+        traces = apply_stochastic_coda(traces, tP_by_sta, coda_g0, coda_qc,
+                                       coda_gamma, f_ref, rng)
+    else:
+        coda_g0 = coda_qc = coda_gamma = float("nan")
+
+    # Per-station site response (flat gain + randomised resonance peaks).
+    if cfg.apply_site_response and traces:
+        traces = apply_site_response(
+            traces, rng, gain_db_range=cfg.site_gain_db_range,
+            n_peaks_range=cfg.site_n_peaks_range,
+            peak_freq_range=cfg.site_peak_freq_range,
+            peak_q_range=cfg.site_peak_q_range,
+            peak_gain_db_range=cfg.site_peak_gain_db_range)
+
     p_windows = []
     for tr in traces:
         if cfg.bandpass is not None:
@@ -341,13 +608,14 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
         tr.chop(tr.tmin + max(0.0, t_start - tr.tmin),
                 tr.tmin + max(0.0, t_end - tr.tmin), inplace=True,
                 want_incomplete=True)
-        p_windows.append((0, tr.ydata.size))
+        p_windows.append(active_signal_window(tr.ydata, dt=tr.deltat))
 
     snr_db = rng.uniform(*cfg.snr_db_range)
     traces = apply_noise_and_snr(traces, snr_db, cfg.noise_color_exponent,
                                  p_windows, rng,
                                  noise_pool=noise_pool,
-                                 real_noise_prob=cfg.real_noise_prob)
+                                 real_noise_prob=cfg.real_noise_prob,
+                                 correlated_noise_prob=cfg.correlated_noise_prob)
 
     if not traces:
         return None
@@ -367,6 +635,11 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
         "clvd_frac": float(f_clvd), "iso_frac": float(f_iso),
         "stf": stf_params,
         "snr_db": float(snr_db),
+        "t_star_s": float(t_star),
+        "coda_g0": float(coda_g0),
+        "coda_qc": float(coda_qc),
+        "coda_gamma": float(coda_gamma),
+        "site_response_applied": bool(cfg.apply_site_response),
         "bandpass_hz": cfg.bandpass,
         "quantity": cfg.quantity,
         "dt_s": float(dt),
@@ -410,11 +683,22 @@ class _RNG:
 def generate_dataset(cfg: GenConfig, store_id: str, store_superdir: str,
                      n_events: int, out_dir: str, seed: int = 0,
                      download_store: bool = False,
-                     download_site: str = "pyrocko") -> int:
+                     download_site: str = "pyrocko",
+                     stf_family: Optional[str] = None) -> int:
     """Run the full synthetic dataset generation loop.
 
     Imports Pyrocko only here so the module remains importable without Pyrocko
     installed.
+
+    stf_family
+        Optional registered ``stf`` name (see ``grapheq.registry``). When
+        given, forces this family for every event of every class instead of
+        drawing from each class's ``DEFAULT_STF_MIX`` — e.g. to build a
+        dataset entirely from ``brune_spectral`` STFs, whose corner
+        frequency already spans tectonic-like (VT, 1-15 Hz), LF (0.4-3 Hz),
+        and DLF/HYBRID (1-8 Hz) ranges via ``cfg``'s existing per-class
+        frequency fields, giving a single physically consistent spectral
+        model across the whole class continuum.
     """
     from pyrocko import gf, trace
     from pyrocko import moment_tensor as pmt
@@ -447,7 +731,8 @@ def generate_dataset(cfg: GenConfig, store_id: str, store_superdir: str,
             try:
                 res = generate_event(gf, pmt, od, trace, engine, store,
                                      store_id, cfg, rw, eid,
-                                     noise_pool=noise_pool)
+                                     noise_pool=noise_pool,
+                                     stf_family=stf_family)
             except Exception as exc:
                 print(f"[warn] Event {eid} failed: {exc}")
                 continue

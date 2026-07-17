@@ -18,6 +18,31 @@ import numpy as np
 
 
 # ---------------------------------------------------------------------------
+# Spectral → time-domain helper (minimum-phase cepstrum)
+# ---------------------------------------------------------------------------
+
+def _minimum_phase_from_spectrum(S_mag: np.ndarray, n_fft: int) -> np.ndarray:
+    """Reconstruct causal minimum-phase signal from one-sided amplitude spectrum.
+
+    S_mag : length n_fft // 2 + 1.
+    """
+    n_half = n_fft // 2
+    log_S = np.log(np.maximum(S_mag, 1e-12))
+    S_full = np.empty(n_fft)
+    S_full[0] = log_S[0]
+    S_full[1:n_half] = log_S[1:n_half]
+    S_full[n_half] = log_S[n_half]
+    S_full[n_half + 1:] = log_S[n_half - 1:0:-1]
+    c = np.fft.ifft(S_full).real
+    w = np.zeros(n_fft)
+    w[0] = 1.0
+    w[1:n_half] = 2.0
+    w[n_half] = 1.0
+    S_mp = np.exp(np.fft.fft(c * w))
+    return np.fft.irfft(S_mp[:n_half + 1], n=n_fft).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
 # STF rendering — one function per family
 # ---------------------------------------------------------------------------
 
@@ -92,6 +117,30 @@ def _render_stf(stf_dict: dict, dt: float = 0.025) -> np.ndarray:
             mask = t >= d
             y[mask] += (A * np.exp(-(t[mask] - d) / max(tau, dt))
                         * np.sin(2.0 * np.pi * fres * (t[mask] - d)))
+
+    elif family == "brune_spectral":
+        fc = float(stf_dict.get("fc_hz", 2.0))
+        n_exp = float(stf_dict.get("n_exp", 2.0))
+        has_res = bool(stf_dict.get("has_resonance", False))
+        res_hz = float(stf_dict.get("res_hz", 1.0))
+        res_Q = float(stf_dict.get("res_Q", 10.0))
+        n_fft = 2048
+        freqs = np.fft.rfftfreq(n_fft, d=dt)
+        omega = 2.0 * np.pi * freqs
+        omega_c = 2.0 * np.pi * max(fc, 1e-4)
+        S_mag = 1.0 / (1.0 + (omega / omega_c) ** n_exp)
+        S_mag[0] = 1.0
+        if has_res and res_hz > 0.0:
+            omega_r = 2.0 * np.pi * res_hz
+            denom = np.sqrt((omega_r ** 2 - omega ** 2) ** 2
+                            + (omega * omega_r / max(res_Q, 1e-2)) ** 2)
+            R_mag = np.where(denom > 0.0, omega_r ** 2 / denom, 1.0)
+            r_max = float(R_mag.max())
+            if r_max > 0.0:
+                R_mag /= r_max
+            S_mag *= R_mag
+        S_mag /= float(S_mag.max())
+        y = _minimum_phase_from_spectrum(S_mag, n_fft)
 
     elif family == "hybrid":
         trigger_family = stf_dict.get("trigger_stf", "triangular")

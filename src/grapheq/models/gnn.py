@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 
 from .encoders import ScatteringEncoder, mlp  # importing this module registers "wave"
-from ._scatter import scatter_mean, scatter_max
+from ._scatter import scatter_mean, scatter_max, scatter_add, scatter_softmax
 from ..data.schema import CLASSES
 from .. import registry as _reg
 
@@ -17,17 +17,58 @@ from .. import registry as _reg
 # ---------------------------------------------------------------------------
 
 class EdgeMessagePassing(nn.Module):
-    def __init__(self, dim: int, edge_dim: int):
+    """One round of edge-conditioned message passing.
+
+    aggregation
+        ``"mean"`` -- plain mean over incoming messages (legacy behaviour;
+        every neighbour is weighted equally regardless of how much it
+        actually contributes).
+
+        ``"attention"`` -- a second small MLP scores each edge from
+        ``[h_src, h_dst, edge_attr]`` (so it sees the coherence/geodesic edge
+        features directly), normalised per destination node via
+        ``scatter_softmax`` (softmax over incoming edges, Gl. 12-style
+        permutation-invariant aggregation). The network can then learn to
+        down-weight stations that aren't actually carrying coherent signal --
+        the weak/negative-SNR-DLF case where plain mean-aggregation dilutes
+        the few genuinely informative neighbours. The attention-weighted sum
+        is concatenated with plain mean and max (PNA-style multi-aggregation,
+        ~free once mean/max are already computed) before the update MLP, so
+        a degenerate/collapsed attention distribution still leaves mean/max
+        as a fallback signal.
+    """
+
+    def __init__(self, dim: int, edge_dim: int, aggregation: str = "mean"):
         super().__init__()
+        if aggregation not in ("mean", "attention"):
+            raise ValueError(f"aggregation must be 'mean' or 'attention', got {aggregation!r}")
+        self.aggregation = aggregation
         self.msg = mlp([2 * dim + edge_dim, dim, dim])
-        self.upd = mlp([2 * dim, dim, dim])
+        if aggregation == "attention":
+            self.score = mlp([2 * dim + edge_dim, dim, 1])
+            agg_dim = 3 * dim   # attention-weighted-sum ⊕ mean ⊕ max
+        else:
+            agg_dim = dim
+        self.upd = mlp([dim + agg_dim, dim, dim])
         self.norm = nn.LayerNorm(dim)
 
     def forward(self, h: torch.Tensor, edge_index: torch.Tensor,
                 edge_attr: torch.Tensor) -> torch.Tensor:
         src, dst = edge_index[0], edge_index[1]
-        m = self.msg(torch.cat([h[src], h[dst], edge_attr], dim=-1))
-        agg = scatter_mean(m, dst, h.size(0))
+        n = h.size(0)
+        cat_in = torch.cat([h[src], h[dst], edge_attr], dim=-1)
+        m = self.msg(cat_in)
+
+        if self.aggregation == "attention":
+            score = self.score(cat_in).squeeze(-1)             # (E,) raw logits
+            alpha = scatter_softmax(score, dst, n)              # (E,) sums to 1 per dst node
+            agg_attn = scatter_add(alpha.unsqueeze(-1) * m, dst, n)
+            agg_mean = scatter_mean(m, dst, n)
+            agg_max = scatter_max(m, dst, n)
+            agg = torch.cat([agg_attn, agg_mean, agg_max], dim=-1)
+        else:
+            agg = scatter_mean(m, dst, n)
+
         h2 = self.upd(torch.cat([h, agg], dim=-1))
         return self.norm(h + h2)
 
@@ -72,6 +113,14 @@ class SeismoGNN(nn.Module):
     encoder
         Name of a registered encoder.  Default ``"wave"`` (1-D strided CNN).
 
+    mp_aggregation
+        Aggregation used inside every ``EdgeMessagePassing`` layer:
+        ``"mean"`` (default, legacy) or ``"attention"`` (edges scored from
+        ``[h_src, h_dst, edge_attr]``, softmax-normalised per destination
+        node, concatenated with plain mean/max — see ``EdgeMessagePassing``).
+        Changes the parameter count/shapes, so a checkpoint trained with one
+        value cannot ``load_state_dict`` into a model built with the other.
+
     Backward-compat kwargs
     ----------------------
     ``aux_head`` and ``use_mag`` are still accepted and converted to the
@@ -95,6 +144,7 @@ class SeismoGNN(nn.Module):
                  encoder: str = "wave", encoder_kwargs: dict = None,
                  use_wst: bool = False, wst_sampling_rate: float = 40.0,
                  wst_n_samples: int = 3600, wst_dim: int = 32,
+                 mp_aggregation: str = "mean",
                  # deprecated — converted to heads list entries
                  aux_head: Optional[bool] = None,
                  use_mag: Optional[bool] = None):
@@ -132,7 +182,8 @@ class SeismoGNN(nn.Module):
 
         # Message-passing layers
         self.mp = nn.ModuleList(
-            [EdgeMessagePassing(enc_out, edge_dim) for _ in range(n_layers)])
+            [EdgeMessagePassing(enc_out, edge_dim, aggregation=mp_aggregation)
+             for _ in range(n_layers)])
 
         # Instantiate all registered heads
         self.head_modules = nn.ModuleList()

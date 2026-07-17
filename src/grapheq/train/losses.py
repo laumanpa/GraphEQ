@@ -82,6 +82,26 @@ def p_onset_mse_loss(outputs: dict, batch: dict) -> torch.Tensor:
     return F.mse_loss(node_onset[mask], batch["node_p"][mask])
 
 
+@register("loss", "detect_bce")
+def detect_bce_loss(outputs: dict, batch: dict) -> torch.Tensor:
+    """Binary event-vs-noise detection loss, derived from the same 5-way
+    classify logits — use in place of cross_entropy when you don't care
+    which non-NOISE class fired (e.g. training detection + stf_params only).
+
+    Groups the four non-NOISE class logits via log-sum-exp into a single
+    'event' score and contrasts it with the NOISE logit, so the classify
+    head still exists structurally (other loss terms' zero-tensor fallback
+    branches reference outputs["logits"].device) but is only supervised on
+    the binary event/noise boundary, not on VT vs LF vs DLF vs HYBRID.
+    """
+    logits = outputs["logits"]                              # (B, 5): [NOISE, VT, LF, DLF, HYBRID]
+    noise_logit = logits[:, 0]
+    event_logit = torch.logsumexp(logits[:, 1:], dim=1)
+    two_way = torch.stack([noise_logit, event_logit], dim=1)  # (B, 2)
+    target = (batch["y"] != 0).long()                         # NOISE is always CLASSES[0]
+    return F.cross_entropy(two_way, target)
+
+
 @register("loss", "weighted_cross_entropy")
 def weighted_cross_entropy_loss(outputs: dict, batch: dict,
                                  class_weights: list = None,

@@ -37,7 +37,9 @@ def main(argv=None):
     g.add_argument("--start",             default=None, help="ISO-8601 start time.")
     g.add_argument("--end",               default=None, help="ISO-8601 end time.")
     g.add_argument("--window-s",          type=float, default=None)
-    g.add_argument("--quiet-hour",        type=int,   default=None)
+    g.add_argument("--quiet-hour",        type=str,   default=None,
+                   help="UTC hour (0-23) considered quiet, or 'all'/'none' "
+                        "to disable hour filtering (use every hour).")
     g.add_argument("--max-per-station",   type=int,   default=None)
     g.add_argument("--bandpass",          type=float, nargs=2, default=None,
                    metavar=("FLO", "FHI"))
@@ -45,6 +47,21 @@ def main(argv=None):
     g.add_argument("--catalog",           action="append", default=None,
                    metavar="name:path[:timecol]",
                    help="Events to exclude (repeat for multiple catalogs).")
+    g.add_argument("--no-remove-response", action="store_true",
+                   help="Skip instrument response removal (raw counts). "
+                        "Must match configs/detect.yaml's inference.output_unit "
+                        "handling — the live pipeline removes response by "
+                        "default, so leave this off unless you also disable "
+                        "it there.")
+    g.add_argument("--output-unit",       default=None,
+                   choices=["VEL", "DISP", "ACC"])
+    g.add_argument("--num-workers",       type=int,   default=None,
+                   help="Parallelise across stations (ProcessPoolExecutor). "
+                        "0 = serial (default). Safe to bump up or down between "
+                        "runs -- already-extracted windows in --out-dir are "
+                        "detected by filename at startup and skipped, so "
+                        "re-running (after a crash, or with a different "
+                        "--num-workers) never re-fetches them.")
     args = p.parse_args(argv)
 
     cfg_path = args.config or os.path.join(
@@ -62,12 +79,30 @@ def main(argv=None):
     start            = o("start",             args.start,            None)
     end              = o("end",               args.end,              None)
     window_s         = o("window_s",          args.window_s,         120.0)
-    quiet_hour       = o("quiet_hour",        args.quiet_hour,       3)
+    # Not routed through o()/get(): quiet_hour's meaningful values include
+    # None ("all hours"), but get() treats an explicit YAML null the same
+    # as "key absent" and falls back to the default -- that would silently
+    # turn an intentional `quiet_hour: ~` in the config back into hour 3.
+    quiet_hour_arg = args.quiet_hour
+    if quiet_hour_arg is not None and quiet_hour_arg.strip().lower() in ("", "all", "none"):
+        quiet_hour_arg = "null"   # explicit CLI request for "all hours"
+    if quiet_hour_arg is not None and quiet_hour_arg != "null":
+        quiet_hour = int(quiet_hour_arg)
+    elif quiet_hour_arg == "null":
+        quiet_hour = None
+    elif "quiet_hour" in e:
+        quiet_hour = e["quiet_hour"]   # may be None (YAML null) -> all hours
+    else:
+        quiet_hour = 3
     max_per_station  = o("max_per_station",   args.max_per_station,  50)
     bandpass_raw     = o("bandpass",          args.bandpass,         [0.2, 20.0])
     channel_priority = o("channel_priority",  args.channel_priority,
                          "HH,BH,EH,SH,HN,DP,DH")
     catalog_specs    = o("catalogs",          args.catalog,          [])
+    no_remove_resp_override = True if args.no_remove_response else None
+    remove_response  = not o("no_remove_response", no_remove_resp_override, False)
+    output_unit      = o("output_unit",       args.output_unit,      "VEL")
+    num_workers      = o("num_workers",       args.num_workers,      0)
 
     for label, val in [("sds_root", sds_root), ("inventory", inventory),
                        ("start", start), ("end", end)]:
@@ -88,6 +123,9 @@ def main(argv=None):
         max_per_station=max_per_station,
         channel_priority=channel_priority,
         catalog_specs=catalog_specs or [],
+        remove_response=remove_response,
+        output_unit=output_unit,
+        num_workers=num_workers,
     )
 
 

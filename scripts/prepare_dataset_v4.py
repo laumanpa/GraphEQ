@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Prepare dataset_v4 = dataset_v3 events + synthetic noise + real noise.
+"""Prepare dataset_v4 = dataset_v3 events + real noise.
 
 dataset_v3 had 10k synthetic noise .npz files without catalog entries, so
 they were silently skipped by the loader.  dataset_v4 fixes this by building
 a fresh dataset with:
 
   1. All seismic events from dataset_v3  (symlinked)
-  2. Fresh synthetic noise graphs        (regenerated with correct T)
-  3. Real noise graphs from noise_pool   (new, using real station waveforms)
+  2. Real noise graphs from noise_pool   (using real station waveforms)
+
+Synthetic 1/f NOISE graphs are deliberately not generated: their spectrum
+is unfiltered while every other trace in the dataset (event signal and its
+real-noise background alike) is bandpassed, which let the network separate
+NOISE from events on that spectral mismatch alone instead of learning
+genuine signal detection.
 
 Usage:
     python scripts/prepare_dataset_v4.py [options]
 
-    # Quick test (100 synthetic + 50 real noise):
-    python scripts/prepare_dataset_v4.py --n-syn 100 --n-real 50 --dry-run
+    # Quick test (50 real noise graphs):
+    python scripts/prepare_dataset_v4.py --n-real 50 --dry-run
 
     # Full preparation:
     python scripts/prepare_dataset_v4.py
@@ -41,9 +46,7 @@ VAL_V4       = "/home/plaumann/slink_qseek/dlf_modelling/dataset_v4_val"
 T_TRAIN = 3600
 DT      = 0.025
 
-N_SYN_NOISE  = 5000   # synthetic noise graphs to add to train
 N_REAL_NOISE = 2000   # real noise graphs to add to train
-N_SYN_VAL    = 500    # synthetic noise for val
 N_REAL_VAL   = 500    # real noise for val
 
 
@@ -90,11 +93,8 @@ def main():
     pa.add_argument("--inventory",    default=INVENTORY)
     pa.add_argument("--dst",          default=DATASET_V4)
     pa.add_argument("--val-dst",      default=VAL_V4)
-    pa.add_argument("--n-syn",        type=int, default=N_SYN_NOISE,
-                    help="Synthetic noise graphs (train)")
     pa.add_argument("--n-real",       type=int, default=N_REAL_NOISE,
                     help="Real noise graphs (train)")
-    pa.add_argument("--n-syn-val",    type=int, default=N_SYN_VAL)
     pa.add_argument("--n-real-val",   type=int, default=N_REAL_VAL)
     pa.add_argument("--T",            type=int, default=T_TRAIN)
     pa.add_argument("--dt",           type=float, default=DT)
@@ -104,7 +104,7 @@ def main():
     pa.add_argument("--dry-run",      action="store_true")
     args = pa.parse_args()
 
-    from grapheq.data.noise import generate_noise_dataset, generate_real_noise_graphs
+    from grapheq.data.noise import generate_real_noise_graphs
 
     # ── training set ─────────────────────────────────────────────────────────
     print(f"\n[v4] Preparing training set: {args.dst}")
@@ -122,14 +122,6 @@ def main():
     print(f"  catalog copied: {cat_ok}")
 
     if not args.dry_run:
-        print(f"\n[v4] Generating {args.n_syn} synthetic NOISE graphs ...")
-        generate_noise_dataset(
-            dataset_dir=args.src,    # reads geometry template from here
-            n_events=args.n_syn,
-            seed=args.seed,
-            out_dir=args.dst,        # writes to v4
-        )
-
         print(f"\n[v4] Generating {args.n_real} real NOISE graphs from pool ...")
         generate_real_noise_graphs(
             noise_pool_dir=args.noise_pool,
@@ -141,7 +133,7 @@ def main():
             seed=args.seed + 1,
         )
     else:
-        print(f"  [dry-run] would generate {args.n_syn} synthetic + {args.n_real} real NOISE graphs")
+        print(f"  [dry-run] would generate {args.n_real} real NOISE graphs")
 
     # ── validation set ────────────────────────────────────────────────────────
     if not args.skip_val:
@@ -159,13 +151,6 @@ def main():
         print(f"  catalog copied: {cat_ok_val}")
 
         if not args.dry_run:
-            print(f"\n[v4] Generating {args.n_syn_val} synthetic NOISE graphs (val) ...")
-            generate_noise_dataset(
-                dataset_dir=args.src,
-                n_events=args.n_syn_val,
-                seed=args.seed + 100,
-                out_dir=args.val_dst,
-            )
             print(f"\n[v4] Generating {args.n_real_val} real NOISE graphs (val) ...")
             generate_real_noise_graphs(
                 noise_pool_dir=args.noise_pool,
@@ -177,8 +162,7 @@ def main():
                 seed=args.seed + 101,
             )
         else:
-            print(f"  [dry-run] would generate {args.n_syn_val} synthetic + "
-                  f"{args.n_real_val} real NOISE graphs (val)")
+            print(f"  [dry-run] would generate {args.n_real_val} real NOISE graphs (val)")
 
     print("\n[v4] Done.")
     if not args.dry_run:

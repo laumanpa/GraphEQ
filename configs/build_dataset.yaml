@@ -1,0 +1,76 @@
+# One-command dataset build — unites noise-pool extraction, synthetic event
+# generation, and NOISE-class graph generation into a single, parameter-
+# consistent pipeline.
+#
+#   python scripts/build_dataset.py --config configs/build_dataset.yaml
+#
+# The three individual scripts still exist (extract_noise.py, generate_dataset.py,
+# generate_noise.py) for running a single stage in isolation; this file just
+# wires them together and keeps the shared acquisition parameters (inventory,
+# sampling rate, window length, bandpass, station geometry) identical across
+# all stages — which is what makes EVENT vs. NOISE learnable from the waveform
+# instead of from a geometry/sampling/bandpass mismatch.
+
+pipeline:
+  out_dir: ./dataset            # combined train dataset (events + NOISE graphs)
+  seed: 0
+
+  # Toggle stages. Turn one off to reuse an existing artefact (e.g. skip
+  # extraction when the noise pool already exists). Also settable per-run via
+  # --skip-extract / --skip-events / --skip-noise.
+  steps:
+    extract_noise: true         # build the real-noise pool from an SDS archive
+    generate_events: true       # synthetic events (real-geometry mode)
+    generate_noise: true        # NOISE-class graphs from the pool
+
+  # --- Shared acquisition parameters (kept consistent across every stage) ----
+  inventory: ~                  # StationXML glob, e.g. "/data/stationxml/*.xml"
+                                # (required for real geometry + noise stages)
+  noise_pool_dir: ./noise_pool  # written by extraction, consumed by the rest
+  target_sps: 40.0              # sampling rate; MUST equal the GF store's rate.
+                                # -> noise dt = 1/target_sps
+  window_s: 90.0                # analysis window; -> T = round(window_s*target_sps)
+  bandpass: [0.2, 20.0]         # [flo_hz, fhi_hz], applied everywhere
+  lat0: 50.40                   # ~ Laacher See (source reference / network anchor)
+  lon0: 7.27
+
+  # --- Optional validation split -------------------------------------------
+  # Set val.out_dir to also build a separate val dataset (same pool, offset
+  # seed). Leave null to build only the train set (train.py can still split it
+  # internally via dataset.val_frac).
+  val:
+    out_dir: ~                  # e.g. ./dataset_val
+    n_events: 500
+    n_noise: 500
+
+# --- Stage-specific parameters ----------------------------------------------
+# Anything omitted here inherits from `pipeline` above.
+
+extraction:                     # -> extract_noise()
+  sds_root: ~                   # required if extract_noise step is on
+  start: ~                      # required — ISO-8601, e.g. 2017-10-01T00:00:00
+  end: ~                        # required — ISO-8601
+  window_s: 120.0               # noise snippet length; must be >= pipeline.window_s
+  quiet_hour: 3                 # UTC hour considered quiet (null = all hours)
+  max_per_station: 50
+  channel_priority: "HH,BH,EH,SH,HN,DP,DH"
+  catalogs: []                  # events to exclude: ["name:path[:timecol]", ...]
+  output_unit: VEL              # response-removal target; match synthesis.quantity
+  num_workers: 0
+
+synthesis:                      # -> generate_dataset()
+  store_id: ~                   # required if generate_events step is on
+  store_superdir: ./gf_stores
+  download_store: false
+  download_site: pyrocko
+  n_events: 5000
+  quantity: velocity            # velocity | displacement
+  real_noise_prob: 1.0          # events' background drawn from the real pool
+  correlated_noise_prob: 0.5    # match noise_generation.correlated_frac
+  station_subset: [5, 15]       # per-event station count; match the NOISE graphs
+  stf_family: ~                 # force one registered STF family (null = per-class mix)
+
+noise_generation:               # -> generate_real_noise_graphs()
+  n_events: 2000
+  n_stations: [5, 15]           # match synthesis.station_subset
+  correlated_frac: 0.5          # match synthesis.correlated_noise_prob

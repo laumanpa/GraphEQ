@@ -78,6 +78,9 @@ def load_model_for_inference(
         wst_sampling_rate=a.get("wst_sampling_rate", 40.0),
         wst_n_samples=T_ck,
         wst_dim=a.get("wst_dim", 32),
+        # "mean" for checkpoints saved before mp_aggregation existed --
+        # matches how they were actually trained (see evaluate/metrics.py::load_model).
+        mp_aggregation=a.get("mp_aggregation", "mean"),
     ).to(device)
     model.load_state_dict(ck["model"])
     model.eval()

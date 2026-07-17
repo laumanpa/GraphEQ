@@ -89,3 +89,69 @@ def coherence_cc_edge(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
     Requires scipy.  Computationally expensive (O(T) per edge pair).
     """
     return coherence_features(arr_i, arr_j, dt)
+
+
+# ---------------------------------------------------------------------------
+# Subwindow-averaged spectral coherence (magnitude-squared Cij(f))
+# ---------------------------------------------------------------------------
+
+# Default bands tuned for volcanic DLF (Eifel): dlf_fres_hz spans 1-8 Hz in
+# GenConfig (synthesis.py), so the two coherence bands below bracket the
+# resonance frequency range where sub-station-noise DLF signal is expected
+# to be phase-coherent across the network.
+SPECTRAL_COHERENCE_BANDS_HZ: Tuple[Tuple[float, float], ...] = ((1.0, 5.0), (5.0, 8.0))
+N_SPECTRAL_COHERENCE_FEATS = len(SPECTRAL_COHERENCE_BANDS_HZ)
+
+
+def spectral_coherence_features(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
+                                bands_hz: Tuple[Tuple[float, float], ...] =
+                                SPECTRAL_COHERENCE_BANDS_HZ,
+                                subwin_s: float = 4.0) -> List[float]:
+    """Magnitude-squared spectral coherence Cij(f), averaged over M subwindows.
+
+    Unlike ``coherence_features`` (single full-window cross-correlation),
+    this estimates Welch's magnitude-squared coherence
+    ``|Pxy(f)|^2 / (Pxx(f) Pyy(f))`` from many overlapping subwindows of
+    length ``subwin_s``.  Averaging over M subwindows (instead of one
+    cross-correlation over the whole window) is what makes the estimate
+    stable when the coherent DLF signal sits below single-station SNR —
+    exactly the regime described in the Operator Framework's covariance-
+    mediated detection case (Cij(f,t), Def./Eq. for network covariance).
+
+    Returns one float per band: the mean coherence magnitude in [0, 1]
+    within that band.  Only the Z-component is used (see ``coherence_features``
+    for the same rationale).
+    """
+    from scipy.signal import coherence as _scipy_coherence
+
+    z_i = arr_i[0].astype(np.float64)
+    z_j = arr_j[0].astype(np.float64)
+    fs = 1.0 / dt
+
+    nperseg = int(min(max(subwin_s / dt, 8), z_i.size))
+    if nperseg < 8 or z_i.size < 2 * nperseg:
+        return [0.0] * len(bands_hz)
+
+    f, cxy = _scipy_coherence(z_i, z_j, fs=fs, nperseg=nperseg,
+                              noverlap=nperseg // 2)
+
+    feats = []
+    for flo, fhi in bands_hz:
+        mask = (f >= flo) & (f <= fhi)
+        if not np.any(mask):
+            feats.append(0.0)
+        else:
+            feats.append(float(np.clip(np.mean(cxy[mask]), 0.0, 1.0)))
+    return feats
+
+
+@register("edge_feature", "coherence_spectral", dim=N_SPECTRAL_COHERENCE_FEATS)
+def coherence_spectral_edge(arr_i: np.ndarray, arr_j: np.ndarray, dt: float,
+                            meta_i: dict, meta_j: dict) -> List[float]:
+    """Registered wrapper: subwindow-averaged spectral coherence for an edge.
+
+    Add ``coherence_spectral`` to ``features.edge`` in the config to enable.
+    Requires scipy.  Complements ``coherence_cc``; combine both for an
+    ablation comparison.
+    """
+    return spectral_coherence_features(arr_i, arr_j, dt)

@@ -18,6 +18,25 @@ pip install -e ".[synthesis,extraction,wst,viz]"
 
 All scripts are driven by YAML config files.  Edit the file for your deployment once; pass individual overrides on the command line when needed.
 
+### Build the whole dataset in one step (recommended)
+
+`build_dataset.py` runs noise-pool extraction, synthetic event generation, and NOISE-class graph generation as a single pipeline, keeping the shared acquisition parameters (inventory, sampling rate, window length, bandpass, station geometry) identical across all three stages.  Consistency there is what forces the network to learn EVENT vs. NOISE from the *waveform* rather than from a geometry/sampling/bandpass mismatch.
+
+```bash
+# Edit configs/build_dataset.yaml (inventory, store_id, sds_root, start/end, …)
+python scripts/build_dataset.py --config configs/build_dataset.yaml
+
+# Preview the plan without importing pyrocko/obspy or writing anything:
+python scripts/build_dataset.py --config configs/build_dataset.yaml --dry-run
+
+# Reuse an existing noise pool; only (re)build events + NOISE graphs:
+python scripts/build_dataset.py --config configs/build_dataset.yaml --skip-extract
+```
+
+Each stage can be toggled via `pipeline.steps` in the config or the `--skip-extract` / `--skip-events` / `--skip-noise` flags.  The NOISE stage reads its window length and sampling interval back from the events that were actually generated, so the two classes can never drift apart.
+
+The individual steps below remain available for running one stage in isolation.
+
 ### 1 — Extract real noise
 
 ```bash
@@ -83,6 +102,7 @@ Each script has a matching config file under `configs/`:
 
 | Script | Config file | Key fields |
 |---|---|---|
+| `build_dataset.py` | `configs/build_dataset.yaml` | `pipeline.inventory`, `synthesis.store_id`, `extraction.sds_root/start/end` |
 | `train.py` | `configs/default.yaml` | `dataset.dir`, `training.*`, `model.*`, `device` |
 | `evaluate.py` | `configs/evaluate.yaml` | `evaluation.ckpt`, `evaluation.dataset_dir` |
 | `generate_dataset.py` | `configs/generate_dataset.yaml` | `synthesis.store_id`, `synthesis.n_events` |

@@ -127,6 +127,7 @@ def main(argv=None):
     use_wst      = o("model", "use_wst",           args.use_wst,           False)
     wst_sr       = o("model", "wst_sampling_rate", args.wst_sampling_rate, 40.0)
     wst_dim      = o("model", "wst_dim",           args.wst_dim,           32)
+    mp_aggregation = o("model", "mp_aggregation",  None,                   "mean")
 
     # Heads: new format preferred; legacy --use-mag / use_coherence as fallback.
     head_specs = get(cfg, "model", "heads", override=None, default=None)
@@ -189,6 +190,7 @@ def main(argv=None):
         cfg_tbl.add_row("lr",              str(lr))
         cfg_tbl.add_row("encoder",         encoder_name)
         cfg_tbl.add_row("emb_dim/layers",  f"{emb_dim} / {layers}")
+        cfg_tbl.add_row("mp_aggregation",  mp_aggregation)
         cfg_tbl.add_row("edge_features",   str(edge_features))
         cfg_tbl.add_row("node_normalizer", node_normalizer)
         cfg_tbl.add_row("heads",           str([h["name"] if isinstance(h, dict) else h for h in head_specs]))
@@ -212,6 +214,7 @@ def main(argv=None):
         encoder=encoder_name,
         use_wst=use_wst, wst_sampling_rate=wst_sr,
         wst_n_samples=ds.T, wst_dim=wst_dim,
+        mp_aggregation=mp_aggregation,
     ).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
 
@@ -249,7 +252,13 @@ def main(argv=None):
         print(f"[model] {n_params:,} parameters | "
               f"train={len(train_loader.dataset)} val={len(val_loader.dataset)}")
 
-    best_val = -1.0
+    # -inf, not -1.0: acc_class/acc_detect/combined live in [0, 1] so -1.0
+    # would work for those, but val_loss is negated-and-unbounded (_score()
+    # returns -loss) and routinely exceeds 1.0 in magnitude -- a -1.0
+    # sentinel then never gets beaten, no checkpoint ever saves, and the
+    # final "Model saved to ..." message prints regardless (checkpoint file
+    # never actually created). -inf is correct for all four metrics.
+    best_val = float("-inf")
     best_epoch = 0
     history = []
     counts = np.bincount([g.y for g in ds.graphs], minlength=len(CLASSES))
@@ -319,6 +328,7 @@ def main(argv=None):
                                     "use_wst": use_wst,
                                     "wst_sampling_rate": wst_sr,
                                     "wst_dim": wst_dim,
+                                    "mp_aggregation": mp_aggregation,
                                 },
                                 "best_epoch": best_epoch,
                                 "best_metric": best_metric,
@@ -388,6 +398,7 @@ def main(argv=None):
                                 "use_wst": use_wst,
                                 "wst_sampling_rate": wst_sr,
                                 "wst_dim": wst_dim,
+                                "mp_aggregation": mp_aggregation,
                             },
                             "best_epoch": best_epoch,
                             "best_metric": best_metric,

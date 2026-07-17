@@ -1,0 +1,128 @@
+# Phase 4: STF Identifiable Summary Regression (5 Trials)
+#
+# Adds STFParamHead (psi_STF regression) to the Phase 3 winner.
+# The head predicts (fc_hz, n_falloff, dur_s, centroid_hz, complexity) from
+# the graph-level embedding and is supervised with stf_param_nll loss.
+#
+# Hypothesis: forcing the encoder to represent spectral shape of the source
+# provides a regularisation signal that improves VT vs LF vs DLF separation.
+#
+# Schema change: Graph v2 adds stf_* fields.  Old caches are invalidated
+# automatically via the schema version in the cache key.
+#
+# Run:
+#   srun --time=2-00:00 -u --nodes=1 --ntasks-per-node=1 \
+#        --cpus-per-task=48 --mem=124G \
+#        --gres=gpu:4 --reservation=GPU \
+#        python scripts/sweep.py --config configs/sweep_phase4.yaml
+
+sweep:
+  out_dir: ./sweeps/phase4
+  base_config: configs/default.yaml
+  dataset_dir:     /home/plaumann/slink_qseek/dlf_modelling/dataset_v4
+  val_dataset_dir: /home/plaumann/slink_qseek/dlf_modelling/dataset_v4_val
+  epochs: 60
+  device: auto
+  seed: 42
+  jobs: 4
+  target_fpr: 0.01
+  objective: combined
+  spotcheck:
+    enabled: true
+    top_n: 3
+    threshold_from_eval: true
+    sds_root: /home/plaumann/slink_qseek/data_copy
+    inventory: "/home/plaumann/slink_qseek/metadata2/*.xml"
+    start: '2018-01-13T04:00:00'
+    end:   '2018-01-13T05:30:00'
+    target_sps: 40.0
+    step_s: 15.0
+    knn_k: 10
+    catalogs:
+      - "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat"
+      - "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+    match_tol_s: 30.0
+
+trials:
+  # ── Baseline: Phase 3 winner + STF head (stf_param_nll w=1.0) ───────────────
+  # CE reduced to 0.5 so the STF loss dominates early training gradient.
+  - name: p4_00_stf_w1
+    overrides:
+      features: &coh
+        edge: [geodesic, coherence_cc]
+        node_normalizer: waveform_mad
+      model: &base_stf
+        emb_dim: 64
+        layers: 3
+        use_wst: false
+        heads: [{name: classify}, {name: p_onset}, {name: stf_params}]
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,  weight: 0.5}
+          - {name: p_onset_mse,    weight: 0.1}
+          - {name: stf_param_nll,  weight: 1.0}
+
+  # ── Higher STF weight ─────────────────────────────────────────────────────────
+  - name: p4_01_stf_w2
+    overrides:
+      features: *coh
+      model: *base_stf
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,  weight: 0.5}
+          - {name: p_onset_mse,    weight: 0.1}
+          - {name: stf_param_nll,  weight: 2.0}
+
+  # ── Full CE weight + STF auxiliary ───────────────────────────────────────────
+  # Tests whether stf_param_nll helps on top of the same CE as the p3 winner.
+  - name: p4_02_ce1_stf_w1
+    overrides:
+      features: *coh
+      model: *base_stf
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,  weight: 1.0}
+          - {name: p_onset_mse,    weight: 0.2}
+          - {name: stf_param_nll,  weight: 1.0}
+
+  # ── Larger model + STF head ───────────────────────────────────────────────────
+  - name: p4_03_e80_stf_w1
+    overrides:
+      features: *coh
+      model:
+        emb_dim: 80
+        layers: 3
+        use_wst: false
+        heads: [{name: classify}, {name: p_onset}, {name: stf_params}]
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,  weight: 0.5}
+          - {name: p_onset_mse,    weight: 0.1}
+          - {name: stf_param_nll,  weight: 1.0}
+
+  # ── HYBRID class boost + STF auxiliary ───────────────────────────────────────
+  - name: p4_04_hybw2_stf_w1
+    overrides:
+      features: *coh
+      model: *base_stf
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: weighted_cross_entropy, weight: 0.5,
+             class_weights: [1.0, 1.0, 1.0, 1.0, 2.0]}
+          - {name: p_onset_mse,    weight: 0.1}
+          - {name: stf_param_nll,  weight: 1.0}

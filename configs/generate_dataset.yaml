@@ -17,4 +17,17 @@ synthesis:
 
   # Real noise pool (leave null to use synthetic 1/f noise)
   real_noise_dir: ~
-  real_noise_prob: 0.95
+  real_noise_prob: 1.0
+
+  # Real-geometry mode (STRONGLY recommended for training data).
+  # When inventory_glob is set, each event's network is a random subset of the
+  # real station coordinates (via generate_event's station_overrides) instead
+  # of a random synthetic layout.  This makes the network geometry identical
+  # across the EVENT and NOISE classes, removing the geometry leak that
+  # otherwise lets the GNN separate the classes from edge_attr alone (100 %
+  # detect accuracy in training, constant 0/1 on real data).  noise_pool_dir
+  # optionally restricts events to the exact stations the real-noise graphs
+  # are drawn from.
+  inventory_glob: ~        # e.g. "/data/stationxml/*.xml"
+  noise_pool_dir: ~        # e.g. "/data/noise_pool"
+  station_subset: [5, 15]  # per-event station count; match the NOISE graphs

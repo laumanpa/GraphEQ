@@ -165,3 +165,97 @@ class MagnitudeHead(nn.Module):
             prec_n.unsqueeze(-1), batch["batch"], batch["num_graphs"]
         ).squeeze(-1).clamp(min=1e-8)
         return {"mag_pred": num / den, "mag_logvar": -torch.log(den)}
+
+
+@register("head", "stf_params")
+class STFParamHead(nn.Module):
+    """Graph-level STF identifiable summary regression (Phase 1).
+
+    Predicts psi_STF = (log_fc, n_falloff, log_dur, log_centroid, complexity).
+
+    Input:  g_graph — (B, 2*enc_out_dim) mean+max graph readout
+    Output:
+        stf_pred    (B, 5) — [log_fc, n, log_dur, log_centroid, complex_logit]
+        stf_logvar  (B, 4) — log-variance for the first 4 continuous params
+    """
+
+    def __init__(self, enc_out_dim: int, enc_feat_dim: int, **kwargs):
+        super().__init__()
+        # 5 means + 4 logvars = 9 outputs
+        self.head = mlp([2 * enc_out_dim, enc_out_dim, 9])
+
+    def forward(self, h_node: torch.Tensor, g_graph: torch.Tensor,
+                f, batch: dict) -> dict:
+        out = self.head(g_graph)                    # (B, 9)
+        pred = out[:, :5]                           # (B, 5): means / logit
+        logvar = out[:, 5:9].clamp(-6.0, 4.0)      # (B, 4): logvar for continuous
+        return {"stf_pred": pred, "stf_logvar": logvar}
+
+
+@register("head", "source_physics")
+class SourcePhysicsHead(nn.Module):
+    """Graph-level source physics regression (Phase 2).
+
+    Predicts (log10_depth_km, clvd_frac, iso_frac) with heteroscedastic
+    uncertainty.  These three quantities are highly discriminative across
+    event classes (depth: VT 7km vs DLF/HYBRID 25km; CLVD/ISO: VT ~0 vs
+    LF/DLF 0.05-0.18).
+
+    Input:  g_graph — (B, 2*enc_out_dim) mean+max graph readout
+    Output:
+        src_pred    (B, 3) — [log_depth, clvd, iso] means
+        src_logvar  (B, 3) — log-variance for each parameter
+    """
+
+    def __init__(self, enc_out_dim: int, enc_feat_dim: int, **kwargs):
+        super().__init__()
+        # 3 means + 3 logvars = 6 outputs
+        self.head = mlp([2 * enc_out_dim, enc_out_dim, 6])
+
+    def forward(self, h_node: torch.Tensor, g_graph: torch.Tensor,
+                f, batch: dict) -> dict:
+        out = self.head(g_graph)                    # (B, 6)
+        pred = out[:, :3]                           # (B, 3): means
+        logvar = out[:, 3:6].clamp(-6.0, 4.0)      # (B, 3): logvar
+        return {"src_pred": pred, "src_logvar": logvar}
+
+
+@register("head", "mdn_posterior")
+class MDNHead(nn.Module):
+    """Mixture Density Network posterior over the joint source parameter space.
+
+    θ = [log_fc, n_falloff, log_dur, log_centroid, complexity,    ← Phase 1 (5)
+         log_depth_km, clvd_frac, iso_frac]                        ← Phase 2 (3)
+
+    This is the NPE operator from the sbi_gnn framework: it approximates
+    p(θ | graph) as a K-component Gaussian mixture, capturing correlations
+    between STF shape and source mechanism that marginal heads cannot.
+
+    Input:  g_graph — (B, 2*enc_out_dim) mean+max graph readout
+    Output:
+        mdn_pi     (B, K)    — mixture log-weights (raw, before softmax)
+        mdn_mu     (B, K, D) — mixture component means (D = 8)
+        mdn_logvar (B, K, D) — mixture component log-variances
+    """
+
+    D = 8  # 5 STF + 3 source
+
+    def __init__(self, enc_out_dim: int, enc_feat_dim: int,
+                 n_components: int = 5, **kwargs):
+        super().__init__()
+        self.K = n_components
+        D = self.D
+        d_in = 2 * enc_out_dim
+        d_h = enc_out_dim
+        # K (pi) + K*D (mu) + K*D (logvar)  =  K * (1 + 2*D)
+        self.head = mlp([d_in, d_h, d_h, self.K * (1 + 2 * D)])
+
+    def forward(self, h_node: torch.Tensor, g_graph: torch.Tensor,
+                f, batch: dict) -> dict:
+        B = g_graph.size(0)
+        K, D = self.K, self.D
+        out = self.head(g_graph)                              # (B, K*(1+2D))
+        mdn_pi = out[:, :K]                                   # (B, K)
+        mdn_mu = out[:, K:K + K * D].view(B, K, D)           # (B, K, D)
+        mdn_logvar = out[:, K + K * D:].view(B, K, D).clamp(-6.0, 4.0)
+        return {"mdn_pi": mdn_pi, "mdn_mu": mdn_mu, "mdn_logvar": mdn_logvar}

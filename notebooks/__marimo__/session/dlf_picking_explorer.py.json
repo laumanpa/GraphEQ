@@ -1,0 +1,321 @@
+{
+  "version": "1",
+  "metadata": {
+    "marimo_version": "0.23.14",
+    "script_metadata_hash": "0dbd27906b40c098b17641d815579d40"
+  },
+  "cells": [
+    {
+      "id": "Hbol",
+      "code_hash": "b5f859fd9444298feb1ce5cecd3f35bd",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/plain": ""
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "MJUe",
+      "code_hash": "7904bb0d52a99ac1c987c906372ac6e5",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/plain": ""
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "vblA",
+      "code_hash": "ada7f94cfd5dea1b806144c1a6c99831",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/markdown": "<span class=\"markdown prose dark:prose-invert contents\"><h1 id=\"dlf-event-browser-picker-detectability\">DLF event browser &amp; picker detectability</h1>\n<ol>\n<li>Pick a time window that contains one or more catalogued DLF events\n   and load the waveforms at every station (does <strong>not</strong> re-fetch\n   automatically -- press <strong>Load</strong>).</li>\n<li>Pick a single station, apply a bandpass, and run STA/LTA or\n   PhaseNet on it to see whether the event would actually trigger a\n   pick (does <strong>not</strong> re-run automatically -- press <strong>Run picking</strong>).</li>\n</ol></span>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "bkHC",
+      "code_hash": "7ca170eae78ffd8b038a4c01f88289b3",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/plain": ""
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "lEQa",
+      "code_hash": "136d0e9cb03128e3dfe94d08662392b6",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/html": "<div style='display: flex;flex: 1;flex-direction: row;justify-content: space-between;align-items: normal;flex-wrap: nowrap;gap: 1.5rem'><marimo-ui-element object-id='bkHC-0' random-id='f9e8dc91-668b-55cf-6e88-d26c13f87282'><marimo-text data-initial-value='&quot;/home/plaumann/slink_qseek/template_matching/DLF_all.dat&quot;' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003eDLF catalog (.dat)&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-placeholder='&quot;&quot;' data-kind='&quot;text&quot;' data-full-width='true' data-disabled='false' data-debounce='true'></marimo-text></marimo-ui-element><marimo-ui-element object-id='bkHC-1' random-id='d7112502-952d-38d7-174a-1a37f0a11a38'><marimo-slider data-initial-value='10' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003ecluster gap [min] (events closer than this are one window)&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='2' data-stop='60' data-step='1' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element></div>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "PKri",
+      "code_hash": "7ce96a49ec6531dc69fa468ca33d69e7",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/plain": ""
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "Xref",
+      "code_hash": "f2de52a6affc5e1b7ba7ad54d2d0cb36",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/html": "<marimo-ui-element object-id='Xref-0' random-id='edec7a01-7a14-0261-4ea7-66b6c0c99a73'><marimo-dropdown data-initial-value='[&quot;2013-09-18 21:40 UTC \u00b7 1 event(s) \u00b7 M0.9-0.9 \u00b7 Ochtendung&quot;]' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003etime window (77 found in 148 events)&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-options='[&quot;2013-09-18 21:40 UTC \u00b7 1 event(s) \u00b7 M0.9-0.9 \u00b7 Ochtendung&quot;,&quot;2013-09-22 20:04 UTC \u00b7 1 event(s) \u00b7 M0.7-0.7 \u00b7 Ochtendung&quot;,&quot;2014-10-21 00:54 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Kruft&quot;,&quot;2015-04-14 21:23\u201321:28 UTC \u00b7 5 event(s) \u00b7 M1.0-1.8 \u00b7 Kruft, Mendig&quot;,&quot;2016-05-18 21:16 UTC \u00b7 1 event(s) \u00b7 M0.6-0.6 \u00b7 Ochtendung&quot;,&quot;2016-06-23 15:14 UTC \u00b7 1 event(s) \u00b7 M1.6-1.6 \u00b7 Kruft&quot;,&quot;2016-06-23 17:59 UTC \u00b7 1 event(s) \u00b7 M0.7-0.7 \u00b7 Mendig&quot;,&quot;2016-06-24 01:06 UTC \u00b7 1 event(s) \u00b7 M0.3-0.3 \u00b7 Mendig&quot;,&quot;2016-12-20 18:28 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Welling&quot;,&quot;2017-05-17 03:48 UTC \u00b7 1 event(s) \u00b7 M0.9-0.9 \u00b7 Mendig&quot;,&quot;2017-06-04 20:36\u201320:38 UTC \u00b7 4 event(s) \u00b7 M0.4-1.1 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-06 00:27 UTC \u00b7 2 event(s) \u00b7 M0.7-0.7 \u00b7 Kruft&quot;,&quot;2017-06-06 03:44 UTC \u00b7 1 event(s) \u00b7 M0.9-0.9 \u00b7 Kruft&quot;,&quot;2017-06-06 19:21\u201319:23 UTC \u00b7 4 event(s) \u00b7 M0.4-0.9 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-07 10:49\u201311:15 UTC \u00b7 6 event(s) \u00b7 M0.8-1.3 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-07 11:35\u201311:41 UTC \u00b7 4 event(s) \u00b7 M0.8-1.3 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-07 20:59\u201321:00 UTC \u00b7 2 event(s) \u00b7 M0.8-1.0 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-08 02:16 UTC \u00b7 1 event(s) \u00b7 M0.4-0.4 \u00b7 Mendig&quot;,&quot;2017-06-08 13:38\u201313:39 UTC \u00b7 2 event(s) \u00b7 M0.8-1.0 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-08 16:23 UTC \u00b7 1 event(s) \u00b7 M0.9-0.9 \u00b7 Mendig&quot;,&quot;2017-06-08 19:48\u201319:49 UTC \u00b7 2 event(s) \u00b7 M0.3-0.4 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-08 20:05 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Kruft&quot;,&quot;2017-06-08 20:27\u201320:28 UTC \u00b7 3 event(s) \u00b7 M0.6-0.7 \u00b7 Kruft&quot;,&quot;2017-06-08 21:29 UTC \u00b7 1 event(s) \u00b7 M0.6-0.6 \u00b7 Kruft&quot;,&quot;2017-06-08 21:40 UTC \u00b7 1 event(s) \u00b7 M0.3-0.3 \u00b7 Mendig&quot;,&quot;2017-06-09 00:34\u201300:44 UTC \u00b7 7 event(s) \u00b7 M0.2-0.9 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-09 02:07 UTC \u00b7 1 event(s) \u00b7 M1.0-1.0 \u00b7 Kruft&quot;,&quot;2017-06-09 03:12\u201303:13 UTC \u00b7 2 event(s) \u00b7 M0.5-0.8 \u00b7 Kruft, Mendig&quot;,&quot;2017-06-09 04:34 UTC \u00b7 2 event(s) \u00b7 M0.7-0.8 \u00b7 Mendig&quot;,&quot;2017-06-09 11:46 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Mendig&quot;,&quot;2017-06-09 16:48\u201316:51 UTC \u00b7 2 event(s) \u00b7 M0.7-0.7 \u00b7 Kruft&quot;,&quot;2017-06-10 19:53 UTC \u00b7 1 event(s) \u00b7 M0.6-0.6 \u00b7 Mendig&quot;,&quot;2017-06-10 20:07 UTC \u00b7 1 event(s) \u00b7 M0.4-0.4 \u00b7 Mendig&quot;,&quot;2017-06-13 21:54 UTC \u00b7 1 event(s) \u00b7 M0.4-0.4 \u00b7 Kruft&quot;,&quot;2017-10-25 00:01\u201300:02 UTC \u00b7 4 event(s) \u00b7 M0.7-1.1 \u00b7 Kruft&quot;,&quot;2018-04-28 02:39\u201302:44 UTC \u00b7 4 event(s) \u00b7 M0.7-1.3 \u00b7 Mendig, Ochtendung&quot;,&quot;2018-05-18 18:02\u201318:03 UTC \u00b7 3 event(s) \u00b7 M0.7-1.3 \u00b7 Kruft&quot;,&quot;2018-06-05 22:34 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Kruft&quot;,&quot;2018-06-30 03:29\u201303:30 UTC \u00b7 3 event(s) \u00b7 M0.9-1.3 \u00b7 Kruft&quot;,&quot;2018-10-05 01:26\u201301:31 UTC \u00b7 7 event(s) \u00b7 M0.6-1.3 \u00b7 Glees, Kruft, Mendig&quot;,&quot;2019-08-07 21:13\u201321:14 UTC \u00b7 4 event(s) \u00b7 M1.3-1.5 \u00b7 Kruft, Mendig&quot;,&quot;2019-10-29 17:43 UTC \u00b7 2 event(s) \u00b7 M1.3-1.3 \u00b7 Kruft&quot;,&quot;2021-04-07 22:28 UTC \u00b7 2 event(s) \u00b7 M1.4-1.5 \u00b7 Mendig&quot;,&quot;2021-05-06 21:59 UTC \u00b7 1 event(s) \u00b7 M1.4-1.4 \u00b7 Mendig&quot;,&quot;2021-05-06 22:30 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Kruft&quot;,&quot;2021-05-06 22:42 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Kruft&quot;,&quot;2021-05-10 18:38\u201318:39 UTC \u00b7 2 event(s) \u00b7 M1.0-1.3 \u00b7 Kruft, Mendig&quot;,&quot;2021-06-19 19:09 UTC \u00b7 1 event(s) \u00b7 M0.5-0.5 \u00b7 Mendig&quot;,&quot;2021-08-17 11:29\u201311:30 UTC \u00b7 2 event(s) \u00b7 M1.0-1.5 \u00b7 Mendig&quot;,&quot;2021-08-22 01:18 UTC \u00b7 1 event(s) \u00b7 M1.0-1.0 \u00b7 Kruft&quot;,&quot;2021-11-17 02:16\u201302:17 UTC \u00b7 3 event(s) \u00b7 M1.2-1.2 \u00b7 Mendig&quot;,&quot;2021-11-17 02:42\u201302:53 UTC \u00b7 4 event(s) \u00b7 M0.6-1.6 \u00b7 Kruft, Mendig&quot;,&quot;2021-11-17 03:33\u201303:35 UTC \u00b7 3 event(s) \u00b7 M1.0-1.0 \u00b7 Mendig&quot;,&quot;2021-11-20 02:57 UTC \u00b7 1 event(s) \u00b7 M0.8-0.8 \u00b7 Mendig&quot;,&quot;2021-11-20 23:56\u201323:57 UTC \u00b7 2 event(s) \u00b7 M1.0-1.1 \u00b7 Kruft, Mendig&quot;,&quot;2021-12-18 23:26\u201323:36 UTC \u00b7 4 event(s) \u00b7 M0.4-0.8 \u00b7 Mendig&quot;,&quot;2021-12-18 23:49\u201323:55 UTC \u00b7 2 event(s) \u00b7 M0.4-0.4 \u00b7 Mendig&quot;,&quot;2022-03-06 16:03 UTC \u00b7 2 event(s) \u00b7 M0.8-0.9 \u00b7 Mendig&quot;,&quot;2022-03-24 02:07\u201302:08 UTC \u00b7 3 event(s) \u00b7 M0.5-0.8 \u00b7 Mendig&quot;,&quot;2022-04-01 07:03 UTC \u00b7 1 event(s) \u00b7 M1.6-1.6 \u00b7 Mendig&quot;,&quot;2022-04-19 19:44 UTC \u00b7 1 event(s) \u00b7 M1.3-1.3 \u00b7 Mendig&quot;,&quot;2023-07-14 20:13 UTC \u00b7 1 event(s) \u00b7 M0.4-0.4 \u00b7 Mendig&quot;,&quot;2023-07-15 00:05 UTC \u00b7 1 event(s) \u00b7 M0.4-0.4 \u00b7 Thuer&quot;,&quot;2023-07-15 00:28 UTC \u00b7 1 event(s) \u00b7 M0.4-0.4 \u00b7 Kruft&quot;,&quot;2023-07-15 04:34 UTC \u00b7 1 event(s) \u00b7 M0.5-0.5 \u00b7 Mendig&quot;,&quot;2023-07-15 04:50 UTC \u00b7 1 event(s) \u00b7 M0.5-0.5 \u00b7 Mendig&quot;,&quot;2023-07-15 08:23 UTC \u00b7 1 event(s) \u00b7 M0.5-0.5 \u00b7 Mendig&quot;,&quot;2023-07-15 11:18 UTC \u00b7 1 event(s) \u00b7 M0.2-0.2 \u00b7 Mendig&quot;,&quot;2023-07-15 13:36 UTC \u00b7 1 event(s) \u00b7 M0.7-0.7 \u00b7 Mendig&quot;,&quot;2023-07-15 13:51 UTC \u00b7 1 event(s) \u00b7 M0.7-0.7 \u00b7 Mendig&quot;,&quot;2023-07-15 16:58 UTC \u00b7 1 event(s) \u00b7 M0.5-0.5 \u00b7 Mendig&quot;,&quot;2023-07-15 18:10 UTC \u00b7 1 event(s) \u00b7 M0.5-0.5 \u00b7 Kruft&quot;,&quot;2025-03-12 00:05 UTC \u00b7 1 event(s) \u00b7 M50.4-50.4 \u00b7 0.4&quot;,&quot;2025-10-08 01:53 UTC \u00b7 1 event(s) \u00b7 M50.4-50.4 \u00b7 0.8&quot;,&quot;2025-10-15 11:01 UTC \u00b7 1 event(s) \u00b7 M50.4-50.4 \u00b7 1&quot;,&quot;2025-10-15 13:06 UTC \u00b7 1 event(s) \u00b7 M50.4-50.4 \u00b7 1.5&quot;,&quot;2025-10-15 23:29 UTC \u00b7 1 event(s) \u00b7 M50.4-50.4 \u00b7 0.3&quot;]' data-allow-select-none='false' data-searchable='false' data-full-width='true' data-disabled='false'></marimo-dropdown></marimo-ui-element>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "SFPL",
+      "code_hash": "5cd752b2d9e878454be49bcbb69a1e4f",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/markdown": "<span class=\"markdown prose dark:prose-invert contents\"><table>\n<thead>\n<tr>\n<th>time (UTC)</th>\n<th>locality</th>\n<th>mag</th>\n<th>lat, lon</th>\n<th>depth [km]</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>2013-09-18 21:40</td>\n<td>Ochtendung</td>\n<td>0.9</td>\n<td>50.345, 7.339</td>\n<td>43.0</td>\n</tr>\n</tbody>\n</table></span>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "BYtC",
+      "code_hash": "3d812847c31d52a90f94700bf84064ec",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/plain": ""
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "RGSE",
+      "code_hash": "a5f925d7cc8ac14c474b4684377c4c6e",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/html": "<div style='display: flex;flex: 1;flex-direction: column;justify-content: flex-start;align-items: normal;flex-wrap: nowrap;gap: 0.5rem'><div style='display: flex;flex: 1;flex-direction: row;justify-content: space-between;align-items: normal;flex-wrap: nowrap;gap: 0.5rem'><div style='flex: 1'><marimo-ui-element object-id='BYtC-0' random-id='8ab2c5bd-2405-e333-22f4-2ad892cfc3d6'><marimo-text data-initial-value='&quot;/home/plaumann/slink_qseek/eifel_data_2015-2019_sds&quot;' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003eSDS root&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-placeholder='&quot;&quot;' data-kind='&quot;text&quot;' data-full-width='true' data-disabled='false' data-debounce='true'></marimo-text></marimo-ui-element></div></div><div style='display: flex;flex: 1;flex-direction: row;justify-content: space-between;align-items: normal;flex-wrap: nowrap;gap: 0.5rem'><div style='flex: 1'><marimo-ui-element object-id='BYtC-1' random-id='22f29e73-e850-cd6d-7934-a119f20a28fa'><marimo-text data-initial-value='&quot;/home/plaumann/slink_qseek/metadata2_fixed_start/*.xml&quot;' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003einventory glob&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-placeholder='&quot;&quot;' data-kind='&quot;text&quot;' data-full-width='true' data-disabled='false' data-debounce='true'></marimo-text></marimo-ui-element></div></div><div style='display: flex;flex: 1;flex-direction: row;justify-content: space-between;align-items: normal;flex-wrap: nowrap;gap: 1.5rem'><marimo-ui-element object-id='BYtC-2' random-id='7765c777-11d0-8c56-4bf6-9156688e9242'><marimo-slider data-initial-value='2.0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003econtext padding [min] around the event window&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='0.0' data-stop='10.0' data-step='0.5' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element><marimo-ui-element object-id='BYtC-3' random-id='c03e14bb-c9f9-5d9a-47eb-aadcc4745f4a'><marimo-slider data-initial-value='40.0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003etarget sampling rate [Hz]&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='10.0' data-stop='100.0' data-step='5.0' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element><marimo-ui-element object-id='BYtC-4' random-id='e3d3e6f8-e997-05ec-89d7-a63879eb4707'><marimo-checkbox data-initial-value='true' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003eremove instrument response&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-disabled='false'></marimo-checkbox></marimo-ui-element><marimo-ui-element object-id='BYtC-5' random-id='11be25a7-6089-cbaa-fc0c-772958161b73'><marimo-dropdown data-initial-value='[&quot;VEL&quot;]' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003eoutput unit&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-options='[&quot;VEL&quot;,&quot;DISP&quot;,&quot;ACC&quot;]' data-allow-select-none='false' data-searchable='false' data-full-width='false' data-disabled='false'></marimo-dropdown></marimo-ui-element></div><marimo-ui-element object-id='BYtC-6' random-id='f8f0493d-398e-da54-dbb2-c04a381eaca5'><marimo-button data-initial-value='0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003e\u25b6 Load waveforms at all stations&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-kind='&quot;neutral&quot;' data-disabled='false' data-full-width='false'></marimo-button></marimo-ui-element></div>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "Kclp",
+      "code_hash": "cdbb1ecb047ca3f331a6975eb04e0513",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/markdown": "<span class=\"markdown prose dark:prose-invert contents\"><span class=\"paragraph\"><em>Click <strong>Load waveforms at all stations</strong> above to fetch the selected window.</em></span></span>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "emfo",
+      "code_hash": "3ac74ee653ab2ce04abf3ea2eef16446",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "Hstk",
+      "code_hash": "3d29f6c802c34c6d8ddfb782ae6e5d80",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/html": "<marimo-ui-element object-id='Hstk-0' random-id='5613c18f-fb03-9b6d-d700-8003cb7e9281'><marimo-radio data-initial-value='&quot;Z&quot;' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003ecomponent&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-options='[&quot;Z&quot;,&quot;N&quot;,&quot;E&quot;]' data-inline='true' data-disabled='false'></marimo-radio></marimo-ui-element>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "nWHF",
+      "code_hash": "ef416e8f145bcff2e521555dd21c5060",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "iLit",
+      "code_hash": "172546c1f6d28bfe5e886a9a9d0e054e",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "ZHCJ",
+      "code_hash": "d57546cd959a191366a42d820b9b4a09",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/html": "<div style='display: flex;flex: 1;flex-direction: row;justify-content: space-between;align-items: normal;flex-wrap: nowrap;gap: 1.5rem'><marimo-ui-element object-id='ZHCJ-0' random-id='0bba9d87-8b89-39e5-ae17-906515575dab'><marimo-slider data-initial-value='1.0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003ebandpass lo [Hz]&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='0.1' data-stop='19.0' data-step='0.1' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element><marimo-ui-element object-id='ZHCJ-1' random-id='a213bf34-1136-236d-70c5-a5cfbf366832'><marimo-slider data-initial-value='8.0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003ebandpass hi [Hz]&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='0.2' data-stop='20.0' data-step='0.1' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element></div>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "ROlb",
+      "code_hash": "3175a9e52bba6077e1ccdaa59c4d6eda",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "qnkX",
+      "code_hash": "91319a8ba13c22a5042ab615d1e519df",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/markdown": "<span class=\"markdown prose dark:prose-invert contents\"><table>\n<thead>\n<tr>\n<th>method</th>\n<th>notes</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>sta_lta</code></td>\n<td>Pyrocko <code>Trace.sta_lta_centered</code> per component (short-window average centered on a long-window average, scaled to <code>[0, 1]</code>); a classic on/off threshold trigger is applied to the resulting characteristic function.</td>\n</tr>\n<tr>\n<td><code>phasenet</code></td>\n<td>Pretrained PhaseNet (SeisBench, <code>\"original\"</code> weights) run on the 3-component stream; picks are P/S detections above the probability threshold.</td>\n</tr>\n</tbody>\n</table></span>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "TqIu",
+      "code_hash": "152a5d86958dcad3336df9e5cdc2eb15",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/plain": ""
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "Vxnm",
+      "code_hash": "dfab7694873dea2b5ac7707ed11cb693",
+      "outputs": [
+        {
+          "type": "data",
+          "data": {
+            "text/html": "<div style='display: flex;flex: 1;flex-direction: column;justify-content: flex-start;align-items: normal;flex-wrap: nowrap;gap: 0.5rem'><marimo-ui-element object-id='TqIu-0' random-id='c1335cc6-9d4e-5fce-2c81-14eb6f73e691'><marimo-dropdown data-initial-value='[&quot;sta_lta&quot;]' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003epicking method&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-options='[&quot;sta_lta&quot;,&quot;phasenet&quot;]' data-allow-select-none='false' data-searchable='false' data-full-width='false' data-disabled='false'></marimo-dropdown></marimo-ui-element><div style='display: flex;flex: 1;flex-direction: row;justify-content: space-between;align-items: normal;flex-wrap: nowrap;gap: 1.5rem'><marimo-ui-element object-id='TqIu-1' random-id='66e9ad43-4794-529e-de13-7a2b3124542c'><marimo-slider data-initial-value='1.0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003eSTA [s]&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='0.2' data-stop='5.0' data-step='0.1' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element><marimo-ui-element object-id='TqIu-2' random-id='52837ba5-9a8e-2f86-4c87-8dd4c27f0633'><marimo-slider data-initial-value='10.0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003eLTA [s]&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='2.0' data-stop='60.0' data-step='1.0' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element><marimo-ui-element object-id='TqIu-3' random-id='08bb8503-d80c-8e8f-5ba0-3cc4b32f5fcb'><marimo-slider data-initial-value='0.4' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003etrigger ON&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='0.05' data-stop='1.0' data-step='0.01' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element><marimo-ui-element object-id='TqIu-4' random-id='37f7390a-3208-024a-dd40-a9f88306ef9e'><marimo-slider data-initial-value='0.15' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003etrigger OFF&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-start='0.01' data-stop='0.5' data-step='0.01' data-steps='[]' data-debounce='false' data-disabled='false' data-orientation='&quot;horizontal&quot;' data-show-value='true' data-include-input='false' data-full-width='false'></marimo-slider></marimo-ui-element></div><marimo-ui-element object-id='TqIu-6' random-id='f1068eaf-98a5-8242-325d-82cabe6f19f3'><marimo-button data-initial-value='0' data-label='&quot;&#92;u003cspan class=&#92;&quot;markdown prose dark:prose-invert contents&#92;&quot;&#92;u003e&#92;u003cspan class=&#92;&quot;paragraph&#92;&quot;&#92;u003e\u25b6 Run picking&#92;u003c/span&#92;u003e&#92;u003c/span&#92;u003e&quot;' data-kind='&quot;neutral&quot;' data-disabled='false' data-full-width='false'></marimo-button></marimo-ui-element></div>"
+          }
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "DnEU",
+      "code_hash": "8c027072d8290e9c7c7a1e4701d26d7e",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "ulZA",
+      "code_hash": "6103c40ba5e55fe9c463f73c7e10ab1d",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "ecfG",
+      "code_hash": "e9015550dd31e272deb577b62b26f543",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    },
+    {
+      "id": "Pvdt",
+      "code_hash": "eb84ff5d22095e2bd6366cb0c03356e5",
+      "outputs": [
+        {
+          "type": "error",
+          "ename": "ancestor-stopped",
+          "evalue": "This cell wasn't run because an ancestor was stopped with `mo.stop`: ",
+          "traceback": []
+        }
+      ],
+      "console": []
+    }
+  ]
+}

@@ -52,6 +52,10 @@ def load_model(ckpt_path: str, device: str):
         wst_sampling_rate=a.get("wst_sampling_rate", 40.0),
         wst_n_samples=T_ck,
         wst_dim=a.get("wst_dim", 32),
+        # "mean" (not the current train.py default) for checkpoints saved
+        # before mp_aggregation existed -- matches how they were actually
+        # trained, since attention adds parameters "mean"-only state_dicts don't have.
+        mp_aggregation=a.get("mp_aggregation", "mean"),
     ).to(device)
     model.load_state_dict(ck["model"])
     model.eval()

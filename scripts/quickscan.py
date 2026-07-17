@@ -490,6 +490,7 @@ def _plot_detection_sections(
     sections_dir: str,
     remove_response: bool = True,
     pad_s: float = 20.0,
+    max_stations: int = 20,
 ):
     """For each detection save a two-panel PNG: p_event context + Z seismogram section.
 
@@ -498,11 +499,15 @@ def _plot_detection_sections(
     Top  : p_event trace plotted at window CENTRES (w0 + L/2), so the peak
            aligns with where the event energy is richest in the seismogram.
            Dashed line = refined onset estimate.
-    Bottom: Z-component seismogram for every station that returned data, ordered
-            by distance from the network centroid.  Stations used by the model
-            (listed in d["stations"]) are drawn in the event class colour;
-            others in grey.  Traces are MAD-normalised and clipped to ±0.45
-            of inter-station spacing so neighbouring traces never overlap.
+    Bottom: Z-component seismogram for the closest ``max_stations`` stations
+            that returned data (model-used stations from d["stations"] are
+            always included first, then filled up by distance from the
+            network centroid) -- with everything the network saw crammed
+            into one figure, most traces render as an indistinguishable grey
+            smear at normal viewing size even though the underlying data is
+            fine; capping the count keeps each trace legible. Traces are
+            MAD-normalised and clipped to ±0.45 of inter-station spacing so
+            neighbouring traces never overlap.
 
     Filtering: data is loaded with a generous extra margin on both sides so that
     the Butterworth filter transient (≈5/f_lo) is kept outside the display
@@ -585,7 +590,15 @@ def _plot_detection_sections(
                 tr.trim(UTCDateTime(t_disp0), UTCDateTime(t_disp1),
                         nearest_sample=False, pad=True, fill_value=0.0)
 
-        stas_ordered = sorted(streams.keys(), key=_dist)
+        stas_by_dist = sorted(streams.keys(), key=_dist)
+        if max_stations is not None and len(stas_by_dist) > max_stations:
+            # Model-used stations first (they're why this section exists at
+            # all), then fill remaining slots with the nearest others.
+            used = [k for k in stas_by_dist if k in det_stas]
+            rest = [k for k in stas_by_dist if k not in det_stas]
+            stas_ordered = sorted((used + rest)[:max_stations], key=_dist)
+        else:
+            stas_ordered = stas_by_dist
 
         # ── p_event context plotted at window CENTRES ──────────────────────
         # Each dot is at (w0 + L/2 - t_onset), so the peak aligns with the
@@ -879,6 +892,13 @@ def parse_args():
                    help="Sliding-window step in seconds.")
     p.add_argument("--knn-k",      type=int,   default=10,
                    help="Stations per window (kNN selection).")
+    p.add_argument("--stations",   default=None, metavar="STA1,STA2,...",
+                   help="Restrict the scan to only these stations (comma-"
+                        "separated station codes, e.g. DEP01,DEP02,OCHT -- "
+                        "network prefix optional, matched against either the "
+                        "station code alone or NET.STA). Applied before "
+                        "--knn-k, so with fewer stations listed than knn-k "
+                        "every listed station with data is used.")
     p.add_argument("--batch-windows", type=int, default=32)
     p.add_argument("--merge-gap",  type=float, default=30.0,
                    help="Cluster windows within this gap (s) as one event.")
@@ -889,7 +909,19 @@ def parse_args():
     p.add_argument("--plot",       default=None, metavar="FILE.png",
                    help="Save a timeline PNG to this path.")
     p.add_argument("--sections-dir", default=None, metavar="DIR",
-                   help="Save per-detection seismogram section PNGs to this folder.")
+                   help="Save per-detection seismogram section PNGs to this "
+                        "folder. Combined with --catalog, also saves a section "
+                        "for every catalogued event in the scan window that did "
+                        "NOT cross the detection threshold (filename tagged "
+                        "cat_<name>), so you can visually check whether a "
+                        "sub-threshold p_event bump still lines up with "
+                        "real event-looking waveform character.")
+    p.add_argument("--sections-max-stations", type=int, default=20,
+                   help="Cap stations shown per section (model-used stations "
+                        "first, then nearest). With everything the network saw "
+                        "crammed into one figure most traces render as an "
+                        "indistinguishable grey smear at normal viewing size "
+                        "even though the data itself is fine; 0 = show all.")
     p.add_argument("--catalog",    action="append", default=[],
                    metavar="NAME:PATH",
                    help="Reference catalog for comparison (repeat for multiple). "
@@ -941,6 +973,25 @@ def main():
         inventory = os.path.join(inventory.rstrip("/"), "*.xml")
         print(f"       inventory dir → glob: {inventory}")
     inv, stations = read_inventory_meta(inventory)
+
+    if args.stations:
+        wanted = {s.strip().upper() for s in args.stations.split(",") if s.strip()}
+        kept = {}
+        for key, m in stations.items():
+            sta_code = m.get("sta", key.split(".")[-1]).upper()
+            if key.upper() in wanted or sta_code in wanted:
+                kept[key] = m
+        missing = wanted - {m.get("sta", k.split(".")[-1]).upper()
+                            for k, m in stations.items()} - set(stations.keys())
+        if missing:
+            print(f"{_c('[warn]', _YELL)} --stations: not found in inventory: "
+                  f"{sorted(missing)}")
+        if not kept:
+            print(f"{_c('[error]', _RED)} --stations matched none of the "
+                  f"{len(stations)} inventory stations.")
+            return
+        print(f"       --stations filter: {len(stations)} -> {len(kept)} stations")
+        stations = kept
 
     _print_header(args.ckpt, args.start, args.end, threshold, thr_source,
                   len(stations))
@@ -1041,14 +1092,49 @@ def main():
                        catalogs=catalogs, match_tol_s=args.match_tol)
 
     # ── optional per-detection seismogram sections ────────────────────────────
-    if args.sections_dir and merged:
-        _plot_detection_sections(
-            merged, all_windows,
-            client, inv, stations,
-            L, args.target_sps, tuple(args.bandpass),
-            args.sections_dir,
-            remove_response=not args.no_remove_response,
-        )
+    if args.sections_dir:
+        sections_todo = list(merged)
+
+        # Also section catalogued events that did NOT cross the detection
+        # threshold -- these are exactly the "known event, but did the model
+        # even see a sub-threshold bump?" cases that raw p_event numbers or
+        # the timeline plot alone can't answer; seeing the waveform next to
+        # the p_event context makes it visually checkable.
+        if catalogs:
+            matched_times = {d["time"] for d in merged}
+            n_cat_sections = 0
+            for cname, in_win in catalogs:
+                for ct in in_win:
+                    if any(abs(ct - mt) <= args.match_tol for mt in matched_times):
+                        continue  # already covered by an above-threshold detection
+                    nearest = min(all_windows, key=lambda w: abs(w[0] - ct),
+                                 default=None)
+                    if nearest is None:
+                        continue
+                    sections_todo.append({
+                        "time": ct,
+                        "class": f"cat_{cname}",
+                        "p_event": nearest[1],
+                        "n_windows": 1,
+                        "stations": nearest[5],
+                        "magnitude": None,
+                    })
+                    n_cat_sections += 1
+            if n_cat_sections:
+                print(f"[cat] +{n_cat_sections} sub-threshold catalog sections "
+                      f"(tagged cat_<name>)")
+
+        sections_todo.sort(key=lambda d: d["time"])
+        if sections_todo:
+            _plot_detection_sections(
+                sections_todo, all_windows,
+                client, inv, stations,
+                L, args.target_sps, tuple(args.bandpass),
+                args.sections_dir,
+                remove_response=not args.no_remove_response,
+                max_stations=(args.sections_max_stations
+                             if args.sections_max_stations > 0 else None),
+            )
 
 
 if __name__ == "__main__":

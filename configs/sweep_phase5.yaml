@@ -1,0 +1,189 @@
+# Phase 5: Source Physics Supervision (8 Trials)
+#
+# Adds SourcePhysicsHead (log_depth, clvd_frac, iso_frac regression) which
+# provides strong per-class discriminative signal:
+#   depth: VT  7km | LF  3km | DLF 26km | HYBRID 24km  (VT vs DLF/HYBRID separation)
+#   clvd:  VT 0.05 | LF 0.15 | DLF 0.18 | HYBRID 0.15 (VT vs others separation)
+#   iso:   VT 0.03 | LF 0.08 | DLF 0.08 | HYBRID 0.06
+#
+# Trials sweep:
+#   - source_physics alone vs. combined with stf_params from Phase 4
+#   - source_physics weight 0.5 vs. 1.0
+#   - with HYBRID class weight boost (model still confuses DLF <-> HYBRID)
+#
+# Schema change: Graph v3 adds src_* fields.  Old caches auto-invalidated.
+#
+# Run:
+#   srun --time=2-00:00 -u --nodes=1 --ntasks-per-node=1 \
+#        --cpus-per-task=48 --mem=124G \
+#        --gres=gpu:4 --reservation=GPU \
+#        python scripts/sweep.py --config configs/sweep_phase5.yaml
+
+sweep:
+  out_dir: ./sweeps/phase5
+  base_config: configs/default.yaml
+  dataset_dir:     /home/plaumann/slink_qseek/dlf_modelling/dataset_v4
+  val_dataset_dir: /home/plaumann/slink_qseek/dlf_modelling/dataset_v4_val
+  epochs: 60
+  device: auto
+  seed: 42
+  jobs: 4
+  target_fpr: 0.01
+  objective: combined
+  spotcheck:
+    enabled: true
+    top_n: 3
+    threshold_from_eval: true
+    sds_root: /home/plaumann/slink_qseek/data_copy
+    inventory: "/home/plaumann/slink_qseek/metadata2/*.xml"
+    start: '2018-01-13T04:00:00'
+    end:   '2018-01-13T05:30:00'
+    target_sps: 40.0
+    step_s: 15.0
+    knn_k: 10
+    catalogs:
+      - "dlf:/home/plaumann/slink_qseek/template_matching/DLF_all.dat"
+      - "qseek:/home/plaumann/slink_qseek/catalog_clean_7yrs.csv"
+    match_tol_s: 30.0
+
+trials:
+  # ── Source physics only (no STF head) ────────────────────────────────────────
+  # Baseline: does depth+mechanism alone improve VT/DLF separation?
+  - name: p5_00_src_w1
+    overrides:
+      features: &coh
+        edge: [geodesic, coherence_cc]
+        node_normalizer: waveform_mad
+      model: &base_src
+        emb_dim: 64
+        layers: 3
+        use_wst: false
+        heads: [{name: classify}, {name: p_onset}, {name: source_physics}]
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: source_physics_nll,  weight: 1.0}
+
+  # ── Source physics w=2.0 ─────────────────────────────────────────────────────
+  - name: p5_01_src_w2
+    overrides:
+      features: *coh
+      model: *base_src
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: source_physics_nll,  weight: 2.0}
+
+  # ── STF + Source physics (w=1.0 each) ────────────────────────────────────────
+  # Combined Phase 1 + Phase 2: richest auxiliary supervision.
+  - name: p5_02_stf_src_w1
+    overrides:
+      features: *coh
+      model: &full_aux
+        emb_dim: 64
+        layers: 3
+        use_wst: false
+        heads: [{name: classify}, {name: p_onset},
+                {name: stf_params}, {name: source_physics}]
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+
+  # ── STF (w=1) + Source physics (w=2) ─────────────────────────────────────────
+  # Up-weight source physics since depth is a strong depth signal.
+  - name: p5_03_stf_w1_src_w2
+    overrides:
+      features: *coh
+      model: *full_aux
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 2.0}
+
+  # ── STF + Source physics + HYBRID boost ──────────────────────────────────────
+  # HYBRID recall is the main bottleneck; force the classifier to see it.
+  - name: p5_04_stf_src_hybw2
+    overrides:
+      features: *coh
+      model: *full_aux
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: weighted_cross_entropy, weight: 0.5,
+             class_weights: [1.0, 1.0, 1.0, 1.0, 2.0]}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+
+  # ── Focal + STF + Source physics ─────────────────────────────────────────────
+  # Focal loss up-weights hard examples (HYBRID) automatically.
+  - name: p5_05_focal_stf_src
+    overrides:
+      features: *coh
+      model: *full_aux
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: focal,              weight: 1.0}
+          - {name: p_onset_mse,        weight: 0.1}
+          - {name: stf_param_nll,      weight: 1.0}
+          - {name: source_physics_nll, weight: 1.0}
+
+  # ── Larger model (e80) with full aux supervision ──────────────────────────────
+  - name: p5_06_e80_stf_src
+    overrides:
+      features: *coh
+      model:
+        emb_dim: 80
+        layers: 3
+        use_wst: false
+        heads: [{name: classify}, {name: p_onset},
+                {name: stf_params}, {name: source_physics}]
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 0.5}
+          - {name: p_onset_mse,         weight: 0.1}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}
+
+  # ── Full CE weight + both aux heads ──────────────────────────────────────────
+  # Tests whether keeping CE at 1.0 still benefits from aux supervision.
+  - name: p5_07_ce1_stf_src
+    overrides:
+      features: *coh
+      model: *full_aux
+      training:
+        lr: 0.001
+        batch_size: 16
+        lr_schedule: {type: onecycle, pct_start: 0.1, div_factor: 10, final_div_factor: 1000}
+        loss_terms:
+          - {name: cross_entropy,       weight: 1.0}
+          - {name: p_onset_mse,         weight: 0.2}
+          - {name: stf_param_nll,       weight: 1.0}
+          - {name: source_physics_nll,  weight: 1.0}

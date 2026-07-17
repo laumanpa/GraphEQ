@@ -50,9 +50,8 @@ def run_epoch(model, loader, optimizer, device: str,
     det_correct = det_total = 0
 
     for b in loader:
-        for k in ("x", "edge_index", "edge_attr", "y", "node_p",
-                  "node_mask", "node_amp", "mag", "mag_mask", "batch"):
-            b[k] = b[k].to(device)
+        b = {k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+             for k, v in b.items()}
 
         outputs = model(b)
 

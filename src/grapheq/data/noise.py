@@ -68,17 +68,104 @@ def active_signal_window(ydata: np.ndarray, energy_frac: float = 0.98,
 # Shared: coloured noise
 # ---------------------------------------------------------------------------
 
-def colored_noise(n: int, dt: float, exponent: float, rng) -> np.ndarray:
-    """1/f**exponent coloured noise (0=white, ~1=pink/red), unit std."""
+def colored_noise(n: int, dt: float, exponent: float, rng,
+                  bandpass: Optional[Tuple[float, float]] = None) -> np.ndarray:
+    """1/f**exponent coloured noise (0=white, ~1=pink/red), unit std.
+
+    When ``bandpass=(flo, fhi)`` is given the spectrum is band-limited to
+    ``[flo, fhi]`` Hz (fhi clamped to 0.9 * Nyquist).  The synthetic event
+    waveforms are bandpassed with the same passband, so leaving the 1/f
+    fallback full-band would hand the network an out-of-band spectral
+    shortcut ("out-of-band energy ⇒ this is background") that has nothing to
+    do with signal detection.
+    """
     white = rng.standard_normal(n)
     spec = np.fft.rfft(white)
     freqs = np.fft.rfftfreq(n, d=dt)
     scale = np.ones_like(freqs)
     nz = freqs > 0
     scale[nz] = 1.0 / np.power(freqs[nz], exponent / 2.0)
+    if bandpass is not None:
+        nyq = 0.5 / dt
+        flo = max(float(bandpass[0]), 0.0)
+        fhi = min(float(bandpass[1]), 0.9 * nyq)
+        if flo > 0.0:
+            scale[freqs < flo] = 0.0
+        if fhi > 0.0:
+            scale[freqs > fhi] = 0.0
     noisy = np.fft.irfft(spec * scale, n=n)
     std = noisy.std()
     return (noisy / std if std > 0 else noisy).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Real station geometry pool (shared by event synthesis and NOISE graphs)
+# ---------------------------------------------------------------------------
+
+def load_station_coords(inventory_glob: str) -> Dict[str, Tuple[float, float]]:
+    """Return ``{'NET.STA': (lat, lon)}`` from one or more StationXML files."""
+    from obspy import read_inventory
+
+    paths = sorted(glob.glob(inventory_glob))
+    if not paths:
+        raise SystemExit(f"No StationXML at {inventory_glob}")
+    inv = read_inventory(paths[0])
+    for p in paths[1:]:
+        inv += read_inventory(p)
+    coords: Dict[str, Tuple[float, float]] = {}
+    for net in inv:
+        for sta in net:
+            coords[f"{net.code}.{sta.code}"] = (float(sta.latitude),
+                                                float(sta.longitude))
+    return coords
+
+
+def pool_station_keys(noise_pool_dir: str) -> Set[str]:
+    """Station keys (``NET.STA``) that have at least one snippet in the pool.
+
+    Matches the ``fname.split('_')[0]`` indexing used by
+    :func:`generate_real_noise_graphs`, so events can be restricted to exactly
+    the stations the NOISE class draws from.
+    """
+    keys: Set[str] = set()
+    for fpath in glob.glob(os.path.join(noise_pool_dir, "*.npz")):
+        keys.add(os.path.basename(fpath).split("_")[0])
+    return keys
+
+
+def draw_station_subset(pool_keys, coords: Dict[str, Tuple[float, float]],
+                        n_range: Tuple[int, int], rng, lat0: float, lon0: float
+                        ) -> List[dict]:
+    """Draw a random station subset from a pool of *real* coordinates.
+
+    Shared by event synthesis (via ``generate_event``'s ``station_overrides``)
+    and NOISE-graph generation so both classes see one identical network-
+    geometry distribution.  Without this, event graphs (random synthetic
+    layouts) and NOISE graphs (the real Eifel network) are trivially separable
+    from ``edge_attr`` geometry alone — a leak that lets the GNN classify
+    EVENT vs. NOISE without ever looking at the waveform.
+
+    Returns a list of ``{"sta", "lat", "lon", "dist_m", "az_deg", "pool_key"}``
+    dicts (aliases ``S00``…); the extra keys are ignored by
+    ``make_targets_from_stations`` and harmless in the catalog.
+    """
+    from .schema import geodesic_dist_az
+
+    pool_keys = list(pool_keys)
+    k_max = min(int(n_range[1]), len(pool_keys))
+    k_min = min(int(n_range[0]), k_max)
+    n = int(rng.integers(k_min, k_max + 1))
+    idx = rng.choice(len(pool_keys), size=n, replace=False)
+    out = []
+    for i, j in enumerate(idx):
+        key = pool_keys[int(j)]
+        lat, lon = coords[key]
+        dist, az = geodesic_dist_az(lat0, lon0, float(lat), float(lon))
+        out.append({"sta": f"S{i:02d}", "lat": float(lat), "lon": float(lon),
+                    "dist_m": float(dist),
+                    "az_deg": float(np.rad2deg(az)) % 360.0,
+                    "pool_key": str(key)})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +293,8 @@ class RealNoisePool:
 def apply_noise_and_snr(traces, snr_db: float, exponent: float, p_window,
                         rng, noise_pool: Optional[RealNoisePool] = None,
                         real_noise_prob: float = 0.7,
-                        correlated_noise_prob: float = 0.5):
+                        correlated_noise_prob: float = 0.5,
+                        bandpass: Optional[Tuple[float, float]] = None):
     """Set a target SNR.  Noise comes from the real pool (when available and
     randomly selected) or from the 1/f model as fallback.
 
@@ -227,6 +315,9 @@ def apply_noise_and_snr(traces, snr_db: float, exponent: float, p_window,
         ``correlated_frac`` keeps "any inter-station correlation" from
         being a free detect_bce shortcut against the NOISE class — the GNN
         still has to find the source-consistent moveout on top of it.
+    bandpass
+        Passband applied to the 1/f fallback noise so it matches the
+        bandpassed event waveforms (no out-of-band spectral shortcut).
     """
     sig_vals = []
     for tr, (i0, i1) in zip(traces, p_window):
@@ -263,7 +354,7 @@ def apply_noise_and_snr(traces, snr_db: float, exponent: float, p_window,
         elif use_real:
             nz = noise_pool.sample(n, rng)
         else:
-            nz = colored_noise(n, tr.deltat, exponent, rng)
+            nz = colored_noise(n, tr.deltat, exponent, rng, bandpass=bandpass)
         tr.set_ydata((tr.ydata + target_noise_rms * nz).astype(np.float32))
     return traces
 

@@ -122,8 +122,23 @@ class GenConfig:
     normal_faulting_bias: Tuple[str, ...] = ("DLF", "LF", "HYBRID")
 
     # Network geometry
+    #
+    # Two modes:
+    #   * synthetic (default): random station layouts via ``make_targets``.
+    #   * real-pool (inventory_glob set): each event's network is a random
+    #     subset of the *real* station coordinates — identical distribution to
+    #     the NOISE graphs (see generate_real_noise_graphs).  Use this for
+    #     training data, otherwise event graphs (random layouts) and NOISE
+    #     graphs (the real network) are separable from ``edge_attr`` geometry
+    #     alone and the GNN learns a class shortcut unrelated to the waveform
+    #     (~100 % detect accuracy in training, constant 0/1 on real data).
     n_stations: Tuple[int, int] = (4, 30)
     dist_range_m: Tuple[float, float] = (3.0 * KM, 120.0 * KM)
+
+    # Real-geometry mode (recommended for training data).
+    inventory_glob: Optional[str] = None   # StationXML glob for real coordinates
+    noise_pool_dir: Optional[str] = None   # restrict events to pool stations
+    station_subset: Tuple[int, int] = (5, 15)  # per-event subset size; match NOISE
 
     # Recording parameters
     quantity: str = "velocity"      # "velocity" | "displacement"
@@ -140,7 +155,10 @@ class GenConfig:
     onset_frac_range: Tuple[float, float] = (0.10, 0.80)
 
     # Noise / SNR
-    snr_db_range: Tuple[float, float] = (-3.0, 25.0)  # wide -> also "invisible"
+    # Lower bound extended well below 0 dB so the training set contains events
+    # genuinely buried in the noise — the regime where "uncertain" is correct
+    # and where a well-calibrated detector must not saturate.
+    snr_db_range: Tuple[float, float] = (-12.0, 25.0)  # wide -> also "invisible"
     noise_color_exponent: float = 1.0  # 0=white, ~1=pink (1/f), closer to ground noise
 
     # Real background noise (optional)
@@ -150,7 +168,7 @@ class GenConfig:
     # If set and files are present, the 1/f model is replaced by randomly drawn
     # real snippets.  real_noise_prob controls the mixing ratio.
     real_noise_dir: Optional[str] = None
-    real_noise_prob: float = 0.95
+    real_noise_prob: float = 1.0
     # Of the events using real noise, the fraction drawn as ONE synchronised
     # multi-station snapshot (RealNoisePool.sample_synced) instead of
     # independent per-trace draws. Synced draws also keep a station's Z/N/E
@@ -615,7 +633,8 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
                                  p_windows, rng,
                                  noise_pool=noise_pool,
                                  real_noise_prob=cfg.real_noise_prob,
-                                 correlated_noise_prob=cfg.correlated_noise_prob)
+                                 correlated_noise_prob=cfg.correlated_noise_prob,
+                                 bandpass=cfg.bandpass)
 
     if not traces:
         return None
@@ -720,6 +739,24 @@ def generate_dataset(cfg: GenConfig, store_id: str, store_superdir: str,
 
     noise_pool = RealNoisePool(cfg.real_noise_dir) if cfg.real_noise_dir else None
 
+    # Real-geometry mode: draw each event's network from the *real* station
+    # coordinates (optionally restricted to the noise-pool stations) so event
+    # and NOISE graphs share one geometry distribution — no geometry leak.
+    station_coords = None
+    if cfg.inventory_glob:
+        from .noise import (load_station_coords, pool_station_keys,
+                            draw_station_subset)
+        station_coords = load_station_coords(cfg.inventory_glob)
+        if cfg.noise_pool_dir:
+            keys = pool_station_keys(cfg.noise_pool_dir)
+            station_coords = {k: v for k, v in station_coords.items() if k in keys}
+            if not station_coords:
+                raise SystemExit(
+                    "inventory_glob and noise_pool_dir share no stations — "
+                    "cannot build class-neutral geometry.")
+        print(f"[info] real-geometry mode: {len(station_coords)} stations, "
+              f"subset {cfg.station_subset} per event")
+
     rng = np.random.default_rng(seed)
     rw = _RNG(rng)
 
@@ -728,10 +765,16 @@ def generate_dataset(cfg: GenConfig, store_id: str, store_superdir: str,
     with open(catalog_path, "w") as cat:
         for i in range(n_events):
             eid = f"{i:06d}"
+            overrides = None
+            if station_coords is not None:
+                overrides = draw_station_subset(
+                    sorted(station_coords.keys()), station_coords,
+                    cfg.station_subset, rng, cfg.lat0, cfg.lon0)
             try:
                 res = generate_event(gf, pmt, od, trace, engine, store,
                                      store_id, cfg, rw, eid,
                                      noise_pool=noise_pool,
+                                     station_overrides=overrides,
                                      stf_family=stf_family)
             except Exception as exc:
                 print(f"[warn] Event {eid} failed: {exc}")

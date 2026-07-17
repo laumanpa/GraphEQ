@@ -54,6 +54,12 @@ def main(argv=None):
                    help="Force this registered STF family (e.g. 'brune_spectral') "
                         "for every event of every class, instead of each class's "
                         "own DEFAULT_STF_MIX. See grapheq.data.stf for names.")
+    g.add_argument("--inventory",       default=None,
+                   help="StationXML glob — enables real-geometry mode so event "
+                        "and NOISE graphs share one station-geometry distribution "
+                        "(prevents the EVENT/NOISE geometry leak).")
+    g.add_argument("--noise-pool-dir",  default=None,
+                   help="Restrict event stations to those present in this pool.")
     args = p.parse_args(argv)
 
     cfg_path = args.config or os.path.join(
@@ -76,7 +82,10 @@ def main(argv=None):
     quantity       = o("quantity",       args.quantity,       None)
     window_s       = o("window_s",       args.window_s,       None)
     real_noise_dir = o("real_noise_dir", args.real_noise_dir, None)
-    real_noise_prob = o("real_noise_prob", args.real_noise_prob, 0.95)
+    real_noise_prob = o("real_noise_prob", args.real_noise_prob, 1.0)
+    inventory_glob = o("inventory_glob", args.inventory, None)
+    noise_pool_dir = o("noise_pool_dir", args.noise_pool_dir, None)
+    station_subset = o("station_subset", None, None)
     correlated_noise_prob = o("correlated_noise_prob",
                               args.correlated_noise_prob, 0.5)
     stf_family     = o("stf_family",      args.stf_family,     None)
@@ -101,6 +110,9 @@ def main(argv=None):
     if real_noise_dir is not None: cfg_obj.real_noise_dir = real_noise_dir
     cfg_obj.real_noise_prob = real_noise_prob
     cfg_obj.correlated_noise_prob = correlated_noise_prob
+    if inventory_glob is not None: cfg_obj.inventory_glob = inventory_glob
+    if noise_pool_dir is not None: cfg_obj.noise_pool_dir = noise_pool_dir
+    if station_subset is not None: cfg_obj.station_subset = tuple(station_subset)
 
     generate_dataset(
         cfg=cfg_obj,

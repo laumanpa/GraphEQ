@@ -61,9 +61,22 @@ def focal_loss(outputs: dict, batch: dict, gamma: float = 2.0, **_) -> torch.Ten
 
 
 @register("loss", "cross_entropy")
-def cross_entropy_loss(outputs: dict, batch: dict) -> torch.Tensor:
-    """Standard softmax cross-entropy for 5-class event classification."""
-    return F.cross_entropy(outputs["logits"], batch["y"])
+def cross_entropy_loss(outputs: dict, batch: dict,
+                       label_smoothing: float = 0.0, **_) -> torch.Tensor:
+    """Standard softmax cross-entropy for 5-class event classification.
+
+    ``label_smoothing`` (0..1) softens the one-hot target so the logits are
+    not driven to ±∞ on trivially separable data — the mechanism that lets
+    the softmax/sigmoid saturate to a constant 0/1 on real data.  A small
+    value (~0.05) improves probability calibration.  Configure via::
+
+        loss_terms:
+          - name: cross_entropy
+            weight: 1.0
+            label_smoothing: 0.05
+    """
+    return F.cross_entropy(outputs["logits"], batch["y"],
+                           label_smoothing=label_smoothing)
 
 
 @register("loss", "p_onset_mse")
@@ -83,7 +96,8 @@ def p_onset_mse_loss(outputs: dict, batch: dict) -> torch.Tensor:
 
 
 @register("loss", "detect_bce")
-def detect_bce_loss(outputs: dict, batch: dict) -> torch.Tensor:
+def detect_bce_loss(outputs: dict, batch: dict,
+                    label_smoothing: float = 0.0, **_) -> torch.Tensor:
     """Binary event-vs-noise detection loss, derived from the same 5-way
     classify logits — use in place of cross_entropy when you don't care
     which non-NOISE class fired (e.g. training detection + stf_params only).
@@ -99,12 +113,13 @@ def detect_bce_loss(outputs: dict, batch: dict) -> torch.Tensor:
     event_logit = torch.logsumexp(logits[:, 1:], dim=1)
     two_way = torch.stack([noise_logit, event_logit], dim=1)  # (B, 2)
     target = (batch["y"] != 0).long()                         # NOISE is always CLASSES[0]
-    return F.cross_entropy(two_way, target)
+    return F.cross_entropy(two_way, target, label_smoothing=label_smoothing)
 
 
 @register("loss", "weighted_cross_entropy")
 def weighted_cross_entropy_loss(outputs: dict, batch: dict,
                                  class_weights: list = None,
+                                 label_smoothing: float = 0.0,
                                  **_) -> torch.Tensor:
     """Cross-entropy with per-class weights to address HYBRID under-recall.
 
@@ -112,13 +127,15 @@ def weighted_cross_entropy_loss(outputs: dict, batch: dict,
         - name: weighted_cross_entropy
           weight: 1.0
           class_weights: [1.0, 1.0, 1.0, 1.0, 3.0]  # NOISE VT LF DLF HYBRID
+          label_smoothing: 0.05
     """
     device = outputs["logits"].device
     if class_weights is not None:
         w = torch.tensor(class_weights, dtype=torch.float32, device=device)
     else:
         w = None
-    return F.cross_entropy(outputs["logits"], batch["y"], weight=w)
+    return F.cross_entropy(outputs["logits"], batch["y"], weight=w,
+                           label_smoothing=label_smoothing)
 
 
 @register("loss", "mdn_nll")

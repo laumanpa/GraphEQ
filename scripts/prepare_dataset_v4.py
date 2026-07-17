@@ -14,6 +14,18 @@ real-noise background alike) is bandpassed, which let the network separate
 NOISE from events on that spectral mismatch alone instead of learning
 genuine signal detection.
 
+IMPORTANT — geometry leak
+-------------------------
+For EVENT vs. NOISE to be learnable from the *waveform* rather than from the
+network geometry, the events and the real-noise graphs must share one
+station-geometry distribution.  The real-noise graphs use the real station
+coordinates, so the source events (dataset_v3, symlinked below) must have
+been generated in real-geometry mode — i.e. with ``GenConfig.inventory_glob``
+(and ideally ``noise_pool_dir``) set when running
+``scripts/generate_dataset.py``.  If the source events still use random
+synthetic layouts, regenerate them before running this script; otherwise the
+GNN separates the classes on geometry alone.
+
 Usage:
     python scripts/prepare_dataset_v4.py [options]
 

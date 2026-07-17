@@ -49,6 +49,7 @@ training:
   loss_terms:
     - name: cross_entropy
       weight: 1.0
+      label_smoothing: 0.05   # avoid ±inf logits / saturated probabilities
     - name: p_onset_mse
       weight: 0.2
 

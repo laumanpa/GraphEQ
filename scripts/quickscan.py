@@ -25,6 +25,13 @@ Usage
         --start 2018-01-13T04:00:00 --end 2018-01-13T05:30:00 \\
         --plot detections.png
 
+    # Peak-picking instead of threshold + gap-clustering (separates events
+    # closer together than --merge-gap would allow; see _peak_detections):
+    python scripts/quickscan.py \\
+        --ckpt sweeps/phase1/001_coh/model.pt \\
+        --start 2018-01-13T04:00:00 --end 2018-01-13T05:30:00 \\
+        --detection-mode peaks --min-sep-s 30
+
 Defaults
 --------
   --sds-root   read from configs/detect.yaml (inference.sds_root)
@@ -55,6 +62,11 @@ from grapheq.inference import (
     scan,
     merge_detections,
 )
+from grapheq.inference.io import _get_waveforms_relabeled
+from grapheq.inference.pickstack import (
+    scan_and_stack, stack_station_traces, extract_picks,
+)
+from grapheq.inference.physics import classify_event
 from grapheq.data.schema import CLASSES
 from grapheq.inference.catalog import load_catalog, compare_to_catalogs
 
@@ -173,6 +185,8 @@ def _print_table(merged: list, start: str, end: str,
                f"{pe:>8.5f}  {mag_str:>6}  {sig_str:>5}  "
                f"{d['n_windows']:>5}  {cat_marker:>3}  {stas}")
         print(row)
+        _print_picks(d, i)
+        _print_physics(d, i)
 
     print(sep)
     rate = len(merged) / (dur_s / 3600.0) if dur_s > 0 else 0
@@ -322,6 +336,13 @@ def _diagnose_streams(client, inv, stations: dict,
                 m["net"], m["sta"], m["loc"], m["band"] + "*",
                 UTCDateTime(t0), UTCDateTime(t1))
             if len(st) == 0:
+                # File may exist under this network's directory tree but
+                # carry a stale network code in its header (archive re-key
+                # without header rewrite) -- retry tolerating that.
+                st = _get_waveforms_relabeled(
+                    client, m["net"], m["sta"], m["band"] + "*",
+                    UTCDateTime(t0), UTCDateTime(t1))
+            if len(st) == 0:
                 no_data.append(key)
                 continue
         except Exception:
@@ -413,6 +434,154 @@ def _diagnose_streams(client, inv, stations: dict,
     print()
 
 
+# ── peak-detection (alternative to threshold + gap-clustering) ──────────────
+
+def _peak_detections(all_windows: list, threshold: float, min_sep_s: float,
+                     step_s: float, prominence: float | None = None) -> list:
+    """Local-maximum peak-picking on the continuous p_event(t) trace.
+
+    ``merge_detections`` (the default mode) merges every window above
+    ``threshold`` within ``merge_gap`` seconds into one cluster and reports
+    the FIRST window's time — systematically early relative to the true
+    onset (the window fires as the event enters from its right edge; see
+    ``_refine_onsets``), and it merges two genuinely separate events whenever
+    their above-threshold regions are closer than ``merge_gap``, independent
+    of how confidently the model actually distinguishes them.
+
+    This instead runs ``scipy.signal.find_peaks`` directly on p_event(t):
+    two events survive as two detections as long as they're more than
+    ``min_sep_s`` apart, regardless of how wide either one's above-threshold
+    region is, and one broad single-event bump is reported once, at its
+    actual peak — the same idea as AP G's per-station peak extraction
+    (``inference.pickstack.extract_picks``), just applied to the existing
+    window-level classify p_event trace instead of a retrained
+    ``pick_sequence`` head, so it works with any existing checkpoint.
+
+    Returns a list of dicts in the same shape ``merge_detections`` produces
+    (``time``/``p_event``/``class``/``n_windows``/``magnitude``/
+    ``magnitude_sigma``/``stations``), so everything downstream (onset
+    refinement, table/plot/section rendering, catalog comparison) is unchanged.
+    """
+    import numpy as np
+    from scipy.signal import find_peaks
+
+    if not all_windows:
+        return []
+    by_time = sorted(all_windows, key=lambda w: w[0])
+    pes = np.array([w[1] for w in by_time], dtype=np.float64)
+    distance = max(int(round(min_sep_s / step_s)), 1)
+    peaks, _props = find_peaks(pes, height=threshold, distance=distance,
+                               prominence=prominence)
+
+    merged = []
+    for pk in peaks:
+        w0, pe, cls_idx, mag_mu, mag_sig, stas = by_time[pk]
+        merged.append({
+            "time": float(w0), "p_event": float(pe),
+            "class": CLASSES[cls_idx], "n_windows": 1,
+            "magnitude": float(mag_mu), "magnitude_sigma": float(mag_sig),
+            "stations": list(stas),
+        })
+    return merged
+
+
+# ── per-station arrival times (pick_sequence head) ───────────────────────────
+
+def _station_picks_for_detection(
+        model, client, inv, stations: dict, d: dict,
+        T: int, target_sps: float, bandpass: list, step_s: float,
+        edge_features: list, node_normalizer: str, device: str,
+        knn_k: int, remove_response: bool, zerophase: bool,
+        b_lo_frac: float, b_hi_frac: float, margin_s: float,
+        pick_min_sep_s: float, pick_height: float,
+        pick_sigma_scale: float = 1.0) -> dict:
+    """Per-station arrival times for one already-found detection.
+
+    Runs the AP G stack (``scan_and_stack`` -> ``stack_station_traces`` ->
+    ``extract_picks``) scoped to a small window around ``d["time"]`` instead
+    of the whole scan interval -- cheap enough to do per detection rather
+    than a second full-archive pass. Requires a checkpoint with the
+    ``pick_sequence`` head; returns ``{}`` (silently) if the model doesn't
+    have one, so callers can use this unconditionally.
+
+    Returns ``{sta: {"t": float, "sigma": float, "p": float}}`` -- the pick
+    per station closest to ``d["time"]`` (there can be more than one peak in
+    the margin if the model saw two nearby onsets; the detection's own
+    onset estimate disambiguates which one this detection means).
+    """
+    win_s = T / target_sps
+    t0 = d["time"] - margin_s
+    t1 = d["time"] + win_s + margin_s
+    try:
+        station_bins, dt_bin, _coords = scan_and_stack(
+            client, inv, stations, model, T, target_sps, tuple(bandpass),
+            t0, t1, step_s, threshold=0.0, batch_windows=32, device=device,
+            edge_features=edge_features, node_normalizer=node_normalizer,
+            knn_k=knn_k, remove_response=remove_response, zerophase=zerophase,
+            b_lo_frac=b_lo_frac, b_hi_frac=b_hi_frac)
+    except RuntimeError:
+        return {}   # checkpoint has no pick_sequence head
+    if not station_bins:
+        return {}
+
+    stacked = stack_station_traces(station_bins, dt_bin, t0, t1)
+    picks = extract_picks(stacked, dt_bin, min_sep_s=pick_min_sep_s,
+                          height=pick_height, sigma_scale=pick_sigma_scale)
+    out = {}
+    for sta, entries in picks.items():
+        if not entries:
+            continue
+        out[sta] = min(entries, key=lambda e: abs(e["t"] - d["time"]))
+    return out
+
+
+def _print_picks(d: dict, idx: int) -> None:
+    picks = d.get("picks")
+    if not picks:
+        return
+    parts = []
+    for sta in sorted(picks, key=lambda s: picks[s]["t"]):
+        e = picks[sta]
+        rel = e["t"] - d["time"]
+        parts.append(f"{sta} {rel:+.2f}s(σ{e['sigma']:.2f})")
+    print(f"      {_c('picks:', _DIM)} " + "  ".join(parts))
+
+
+def _print_physics(d: dict, idx: int) -> None:
+    """Print the physics-inversion classification (--classify-physics), if any.
+
+    ``mdn_class_probs`` (derived from the inverted continuous source
+    parameters -- depth/CLVD/ISO/STF shape) is the classification to trust;
+    ``class_probs`` (the classify head's discrete softmax) is printed next
+    to it purely as a cross-check -- see the --classify-physics help text.
+    """
+    mdn = d.get("mdn_class_probs")
+    cls = d.get("class_probs")
+    phys = d.get("source_physics")
+    stf = d.get("stf_params")
+    if not (mdn or cls or phys or stf):
+        return
+
+    if mdn:
+        top = sorted(mdn.items(), key=lambda kv: -kv[1])
+        mdn_str = "  ".join(f"{c}={p:.2f}" for c, p in top if p >= 0.02)
+        print(f"      {_c('mdn_class:', _DIM)}  {mdn_str}")
+    if cls:
+        top = sorted(cls.items(), key=lambda kv: -kv[1])
+        cls_str = "  ".join(f"{c}={p:.2f}" for c, p in top if p >= 0.02)
+        print(f"      {_c('classify (cross-check):', _DIM)}  {cls_str}")
+    if phys:
+        d_km = phys.get("depth_km")
+        clvd = phys.get("clvd")
+        iso  = phys.get("iso")
+        print(f"      {_c('source_physics:', _DIM)}  "
+             f"depth={d_km:.1f}km  clvd={clvd:.2f}  iso={iso:.2f}")
+    if stf:
+        print(f"      {_c('stf_params:', _DIM)}  "
+             f"fc={stf['fc_hz']:.2f}Hz  dur={stf['dur_s']:.2f}s  "
+             f"centroid={stf['centroid_hz']:.2f}Hz  complexity={stf['complexity']:.2f}")
+
+
 # ── onset refinement ─────────────────────────────────────────────────────────
 
 def _refine_onsets(merged: list, all_windows: list, win_len_s: float) -> list:
@@ -498,7 +667,16 @@ def _plot_detection_sections(
     ------
     Top  : p_event trace plotted at window CENTRES (w0 + L/2), so the peak
            aligns with where the event energy is richest in the seismogram.
-           Dashed line = refined onset estimate.
+           Solid dashed line = time reference (x=0): the earliest
+           pick_sequence arrival across stations when ``d["picks"]`` is
+           available (a genuinely time-resolved estimate), else
+           ``_refine_onsets``'s classify-head heuristic. When both exist and
+           disagree, the classify-only estimate is drawn as a dotted grey
+           line for comparison -- ``_refine_onsets``'s "w0_at_50pct + L/2"
+           correction assumes a roughly symmetric firing box around the true
+           onset, which doesn't always hold (irregular STF/coda shape), and
+           can be off by tens of seconds; the pick_sequence head doesn't
+           share that failure mode, so prefer it as ground truth when present.
     Bottom: Z-component seismogram for the closest ``max_stations`` stations
             that returned data (model-used stations from d["stations"] are
             always included first, then filled up by distance from the
@@ -507,7 +685,12 @@ def _plot_detection_sections(
             smear at normal viewing size even though the underlying data is
             fine; capping the count keeps each trace legible. Traces are
             MAD-normalised and clipped to ±0.45 of inter-station spacing so
-            neighbouring traces never overlap.
+            neighbouring traces never overlap. If ``d["picks"]`` is present
+            (i.e. the caller ran with ``--picks``), each station with a
+            pick_sequence arrival gets a black tick + shaded ±sigma band on
+            its own row, offset from the shared dashed onset line by that
+            station's actual moveout -- the visual complement to
+            ``_print_picks``'s terminal output.
 
     Filtering: data is loaded with a generous extra margin on both sides so that
     the Butterworth filter transient (≈5/f_lo) is kept outside the display
@@ -557,10 +740,21 @@ def _plot_detection_sections(
     n_det  = len(merged)
 
     for idx, d in enumerate(merged):
-        t_onset  = d["time"]
         cls_name = d["class"]
         det_stas = set(d.get("stations", []))
         clr      = COLOR.get(cls_name, "#888")
+
+        # Prefer the pick_sequence-derived arrival (earliest across stations,
+        # i.e. the P-onset convention) as the section's time reference: it's
+        # a genuinely time-resolved estimate, unlike d["time"] which comes
+        # from _refine_onsets' heuristic on the classify head's necessarily
+        # wide, window-collapsed p_event plateau. Fall back to d["time"] when
+        # no picks are available (--picks wasn't used, or the checkpoint has
+        # no pick_sequence head).
+        picks_d = d.get("picks") or {}
+        t_onset_classify = d["time"]
+        t_onset = min((p["t"] for p in picks_d.values()), default=t_onset_classify)
+        show_classify_ref = picks_d and abs(t_onset - t_onset_classify) > 1.0
 
         t_iso = str(UTCDateTime(t_onset)).replace(":", "").replace(".", "")[:15]
         fname = f"{idx:04d}_{cls_name}_{t_iso}.png"
@@ -568,10 +762,14 @@ def _plot_detection_sections(
         print(f"  [section {idx + 1}/{n_det}] {fname}")
 
         # ── load waveforms with extra margin to avoid filter transients ───
-        t_load0 = t_onset - pad_s - margin_s
-        t_load1 = t_onset + L + pad_s + margin_s
-        t_disp0 = t_onset - pad_s
-        t_disp1 = t_onset + L + pad_s
+        # Span both reference times (not just t_onset) so nothing relevant
+        # falls outside the loaded/displayed interval when they disagree.
+        t_ref_lo = min(t_onset, t_onset_classify)
+        t_ref_hi = max(t_onset, t_onset_classify)
+        t_load0 = t_ref_lo - pad_s - margin_s
+        t_load1 = t_ref_hi + L + pad_s + margin_s
+        t_disp0 = t_ref_lo - pad_s
+        t_disp1 = t_ref_hi + L + pad_s
 
         streams = load_window_streams(
             client, inv, stations,
@@ -603,12 +801,13 @@ def _plot_detection_sections(
         # ── p_event context plotted at window CENTRES ──────────────────────
         # Each dot is at (w0 + L/2 - t_onset), so the peak aligns with the
         # time when the event is richest — matching what the seismogram shows.
-        ctx_lo = t_onset - L
-        ctx_hi = t_onset + 2.0 * L
+        ctx_lo = t_ref_lo - L
+        ctx_hi = t_ref_hi + 2.0 * L
         m = (aw_t >= ctx_lo) & (aw_t <= ctx_hi)
         ctx_rel = aw_t[m] + half_L - t_onset   # window centres, relative to onset
         ctx_pe  = aw_pe[m]
         ctx_ci  = [aw_ci[i] for i in np.where(m)[0]]
+        t_rel_classify = t_onset_classify - t_onset   # 0 if no picks were used
 
         # ── figure ────────────────────────────────────────────────────────
         n_sta = len(stas_ordered)
@@ -622,7 +821,11 @@ def _plot_detection_sections(
         )
 
         # ── top: p_event panel ─────────────────────────────────────────────
-        ax_p.axvline(0, color="#555", lw=1.0, ls="--", zorder=3, label="onset")
+        onset_label = "P onset (picks)" if picks_d else "onset (classify)"
+        ax_p.axvline(0, color="#555", lw=1.0, ls="--", zorder=3, label=onset_label)
+        if show_classify_ref:
+            ax_p.axvline(t_rel_classify, color="#999", lw=0.8, ls=":", zorder=3,
+                        label="classify onset (heuristic)")
         if len(ctx_rel) > 1:
             ax_p.plot(ctx_rel, ctx_pe, color="#ddd", lw=0.8, zorder=1)
             for rx, rp, rc in zip(ctx_rel, ctx_pe, ctx_ci):
@@ -630,8 +833,9 @@ def _plot_detection_sections(
                              color=COLOR.get(CLASSES[rc], "#888"),
                              s=10, alpha=0.8, linewidths=0, zorder=2)
         # mark the detection's peak p_event — it sits at window centre + bias
-        # relative to onset, so plot it at half_L offset from current d["time"]
-        ax_p.scatter(half_L, d["p_event"], color=clr, s=70, zorder=4,
+        # relative to the classify onset, i.e. half_L + t_rel_classify from
+        # the (possibly pick-based) reference used for this plot's x=0.
+        ax_p.scatter(half_L + t_rel_classify, d["p_event"], color=clr, s=70, zorder=4,
                      edgecolors="k", linewidths=0.9, label=f"p={d['p_event']:.3f}")
         ax_p.set_ylim(-0.04, 1.04)
         ax_p.set_ylabel("p_event", fontsize=8)
@@ -649,6 +853,7 @@ def _plot_detection_sections(
         # ── bottom: seismogram section ─────────────────────────────────────
         spacing = 1.0
         yticks, ylabels = [], []
+        drew_pick = False
         for si, key in enumerate(stas_ordered):
             tr_z = streams[key].get("Z")
             if tr_z is None:
@@ -659,11 +864,19 @@ def _plot_detection_sections(
                      + t0_tr - t_onset)
             y_off = si * spacing
 
-            # MAD normalise; 6×MAD fills ±0.45 of the spacing → no overlap
+            # MAD-normalise, then a SOFT clip (tanh) rather than a hard
+            # np.clip: a hard clip flat-tops anything past the limit, which
+            # on real (non-Gaussian, bursty) background noise reads as a
+            # solid filled block for much of the trace; tanh compresses
+            # large excursions smoothly, so quiet background keeps its
+            # texture and only genuinely large peaks (the event itself)
+            # visibly saturate. 8x (not 6x) MAD gives more headroom before
+            # compression kicks in, since real background often has a
+            # heavier tail than a clean Gaussian's implied 6x-MAD margin.
             mad = float(np.median(np.abs(data - np.median(data))))
             if mad > 0:
-                data = data / (mad * 6.0)
-            data = np.clip(data, -0.45, 0.45)
+                data = data / (mad * 8.0)
+            data = 0.45 * np.tanh(data)
 
             used  = key in det_stas
             lw    = 0.7 if used else 0.4
@@ -675,14 +888,39 @@ def _plot_detection_sections(
                               where=(data > 0), color=c,
                               alpha=0.20 if used else 0.07, lw=0, zorder=1)
 
+            # Per-station arrival time from --picks (pick_sequence head), if
+            # present -- a black tick + shaded ±sigma band, offset from the
+            # shared dashed onset line by however much moveout this station has.
+            pk = picks_d.get(key)
+            if pk is not None:
+                t_pick_rel = pk["t"] - t_onset
+                sig = pk.get("sigma", 0.0) or 0.0
+                ax_s.fill_betweenx([y_off - 0.42, y_off + 0.42],
+                                   t_pick_rel - sig, t_pick_rel + sig,
+                                   color="black", alpha=0.15, lw=0, zorder=3)
+                ax_s.vlines(t_pick_rel, y_off - 0.42, y_off + 0.42,
+                           color="black", lw=1.3, zorder=5,
+                           label="pick_sequence arrival ±σ" if not drew_pick else None)
+                drew_pick = True
+
             yticks.append(y_off)
             sta_code = stations.get(key, {}).get("sta", key)
             dist_km  = _dist(key)
             ylabels.append(f"{sta_code}{'*' if used else ''}  {dist_km:.0f}km")
 
+        if drew_pick:
+            ax_s.legend(fontsize=6, loc="lower right", framealpha=0.8)
+
         ax_s.axvline(0, color="#555", lw=1.0, ls="--", zorder=3)
-        ax_s.axvspan(0, L, color=clr, alpha=0.06, zorder=0)
-        ax_s.set_xlim(-pad_s, L + pad_s)
+        if show_classify_ref:
+            ax_s.axvline(t_rel_classify, color="#999", lw=0.8, ls=":", zorder=3)
+        # Shade the actual model analysis window -- always
+        # [t_onset_classify, t_onset_classify + L], regardless of which
+        # reference the x-axis is zeroed on.
+        ax_s.axvspan(t_rel_classify, t_rel_classify + L, color=clr, alpha=0.06, zorder=0)
+        x_lo = min(-pad_s, t_rel_classify - pad_s)
+        x_hi = max(L + pad_s, t_rel_classify + pad_s)
+        ax_s.set_xlim(x_lo, x_hi)
         ax_s.set_ylim(-spacing * 0.6, len(stas_ordered) * spacing)
         ax_s.set_yticks(yticks)
         ax_s.set_yticklabels(ylabels, fontsize=6)
@@ -900,8 +1138,26 @@ def parse_args():
                         "--knn-k, so with fewer stations listed than knn-k "
                         "every listed station with data is used.")
     p.add_argument("--batch-windows", type=int, default=32)
+    p.add_argument("--detection-mode", choices=["threshold", "peaks"],
+                   default="threshold",
+                   help="'threshold' (default): merge every above-threshold "
+                        "window within --merge-gap into one detection, "
+                        "reported at the first window's (early-biased) time. "
+                        "'peaks': local-maximum peak-picking directly on the "
+                        "p_event(t) trace (scipy.signal.find_peaks) -- two "
+                        "events survive as two detections whenever they're "
+                        "more than --min-sep-s apart, independent of how "
+                        "wide either one's above-threshold region is.")
     p.add_argument("--merge-gap",  type=float, default=30.0,
-                   help="Cluster windows within this gap (s) as one event.")
+                   help="[threshold mode] cluster windows within this gap "
+                        "(s) as one event.")
+    p.add_argument("--min-sep-s",  type=float, default=60.0,
+                   help="[peaks mode] minimum separation (s) between two "
+                        "peak detections.")
+    p.add_argument("--peak-prominence", type=float, default=None,
+                   help="[peaks mode] optional minimum prominence "
+                        "(scipy.signal.find_peaks) to suppress minor "
+                        "shoulders on a broader single-event bump.")
     p.add_argument("--bandpass",   nargs=2, type=float, default=[0.2, 20.0],
                    metavar=("LO", "HI"))
     p.add_argument("--no-remove-response", action="store_true")
@@ -928,6 +1184,51 @@ def parse_args():
                         "Format: name:path  (CSV, DLF .dat, QuakeML, or JSONL).")
     p.add_argument("--match-tol",  type=float, default=60.0,
                    help="Tolerance in seconds for detection↔catalog matching.")
+    p.add_argument("--picks",      action="store_true",
+                   help="Also print per-station arrival times for each "
+                        "detection, via the pick_sequence head (AP G stack, "
+                        "scoped to a small window around each detection -- "
+                        "not a full second archive scan). Requires a "
+                        "checkpoint trained with the 'pick_sequence' head; "
+                        "silently prints nothing extra otherwise.")
+    p.add_argument("--pick-margin-s", type=float, default=60.0,
+                   help="[--picks] extra time (s) scanned on each side of a "
+                        "detection to stack the per-station onset sequence.")
+    p.add_argument("--pick-min-sep-s", type=float, default=2.0,
+                   help="[--picks] minimum separation (s) between two picks "
+                        "at one station.")
+    p.add_argument("--pick-height", type=float, default=0.3,
+                   help="[--picks] peak-detection height threshold on the "
+                        "stacked per-station onset probability.")
+    p.add_argument("--pick-sigma-scale", type=float, default=1.0,
+                   help="[--picks] post-hoc multiplier on pick sigma -- fit "
+                        "with evaluate.metrics.fit_sigma_scale on a labelled "
+                        "validation set if pick_reliability shows the raw "
+                        "sigma is overconfident (the ±sigma band in --plot "
+                        "sections invisibly small, for example).")
+    p.add_argument("--pick-b-lo-frac", type=float, default=0.10,
+                   help="[--picks] lower trained-region fraction of the "
+                        "window (must match training's onset_frac_range).")
+    p.add_argument("--pick-b-hi-frac", type=float, default=0.80,
+                   help="[--picks] upper trained-region fraction of the window.")
+    p.add_argument("--classify-physics", action="store_true",
+                   help="Attach class_probs/mdn_class_probs/source_physics/"
+                        "stf_params to each detection (requires a checkpoint "
+                        "with the source_physics/stf_params/mdn_posterior "
+                        "heads, see configs/default.yaml). mdn_class_probs "
+                        "-- derived from the inverted continuous source "
+                        "parameters -- is the classification to trust; "
+                        "class_probs (the classify head's softmax) is shown "
+                        "only as a cross-check. Like --picks, this is a "
+                        "small extra window+forward pass per detection, not "
+                        "a second archive scan.")
+    p.add_argument("--physics-onset-frac", type=float, default=0.30,
+                   help="[--classify-physics] where in the built window the "
+                        "detection sits (must be inside the trained "
+                        "onset_frac_range).")
+    p.add_argument("--physics-mdn-samples", type=int, default=4000,
+                   help="[--classify-physics] Monte-Carlo samples for the "
+                        "MDN class posterior.")
     return p.parse_args()
 
 
@@ -972,7 +1273,7 @@ def main():
     if os.path.isdir(inventory):
         inventory = os.path.join(inventory.rstrip("/"), "*.xml")
         print(f"       inventory dir → glob: {inventory}")
-    inv, stations = read_inventory_meta(inventory)
+    inv, stations = read_inventory_meta(inventory, at_time=args.start)
 
     if args.stations:
         wanted = {s.strip().upper() for s in args.stations.split(",") if s.strip()}
@@ -1009,14 +1310,21 @@ def main():
         knn_k=args.knn_k,
         remove_response=not args.no_remove_response,
     )
-    detections = [w for w in all_windows if w[1] >= threshold]
-    merged = merge_detections(detections, args.merge_gap)
+    if args.detection_mode == "peaks":
+        merged = _peak_detections(all_windows, threshold, args.min_sep_s,
+                                  args.step_s, prominence=args.peak_prominence)
+    else:
+        detections = [w for w in all_windows if w[1] >= threshold]
+        merged = merge_detections(detections, args.merge_gap)
     merged = _refine_onsets(merged, all_windows, L)
 
     p_max = max((w[1] for w in all_windows), default=0.0)
+    mode_str = (f"peaks (min_sep={args.min_sep_s:.0f}s)"
+               if args.detection_mode == "peaks"
+               else f"threshold (merge_gap={args.merge_gap:.0f}s)")
     print(f"       {len(all_windows)} windows scanned  "
           f"·  max p_event = {p_max:.4f}  "
-          f"·  threshold = {threshold:.4g}  "
+          f"·  threshold = {threshold:.4g}  ·  mode = {mode_str}  "
           f"→  {len(merged)} detections\n")
 
     if not all_windows:
@@ -1080,6 +1388,45 @@ def main():
                   f"({matched_cat}/{len(in_win)} in window)")
         cat_report["n_new_candidates"] = sum(
             1 for j in range(len(merged)) if j not in matched_det_global)
+
+    # ── per-station arrival times (pick_sequence head) ────────────────────────
+    if args.picks and merged:
+        print(_c(f"[picks] computing arrival times for {len(merged)} "
+                 "detection(s) …", _DIM))
+        n_with_picks = 0
+        for d in merged:
+            d["picks"] = _station_picks_for_detection(
+                model, client, inv, stations, d, T, args.target_sps,
+                args.bandpass, args.step_s, edge_features, node_normalizer,
+                device, args.knn_k, not args.no_remove_response, False,
+                args.pick_b_lo_frac, args.pick_b_hi_frac, args.pick_margin_s,
+                args.pick_min_sep_s, args.pick_height, args.pick_sigma_scale)
+            if d["picks"]:
+                n_with_picks += 1
+        if n_with_picks == 0:
+            print(f"{_c('[warn]', _YELL)} --picks: no arrival times found -- "
+                  f"the checkpoint likely has no 'pick_sequence' head "
+                  f"(train with it in configs/default.yaml model.heads).")
+
+    # ── physics-inversion classification (mdn_class_probs, source_physics) ────
+    if args.classify_physics and merged:
+        print(_c(f"[physics] classifying {len(merged)} detection(s) …", _DIM))
+        n_with_physics = 0
+        for d in merged:
+            phys_out = classify_event(
+                model, client, inv, stations, d, T, args.target_sps,
+                tuple(args.bandpass), edge_features, node_normalizer, device,
+                knn_k=args.knn_k, remove_response=not args.no_remove_response,
+                zerophase=False, onset_frac=args.physics_onset_frac,
+                n_mdn_samples=args.physics_mdn_samples)
+            d.update(phys_out)
+            if phys_out:
+                n_with_physics += 1
+        if n_with_physics == 0:
+            print(f"{_c('[warn]', _YELL)} --classify-physics: nothing "
+                  f"produced -- the checkpoint likely has none of "
+                  f"source_physics/stf_params/mdn_posterior (train with "
+                  f"them in configs/default.yaml model.heads).")
 
     # ── print results ─────────────────────────────────────────────────────────
     _print_table(merged, args.start, args.end, cat_report=cat_report)

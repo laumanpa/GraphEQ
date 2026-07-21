@@ -148,13 +148,22 @@ def _train_one(trial_dir: str, trial_config_path: str, ckpt_path: str,
 
 def _evaluate_one(trial_dir: str, ckpt_path: str, val_dataset_dir: str,
                    target_fpr: float, python: str, gpu_id: int = 0) -> Tuple[bool, str]:
-    """Run evaluate.py on the trained checkpoint."""
+    """Run evaluate.py on the trained checkpoint.
+
+    Always passes --include-picks --include-mdn-class: cheap when the
+    checkpoint has neither head (evaluate_one just records "unavailable"),
+    and required for trials that vary pick_sequence/source_physics/
+    stf_params/mdn_posterior to be ranked on what they actually changed
+    (see _objective_score's pick_calibration/mdn_calibration/
+    separation_recall objectives) instead of only on classify accuracy.
+    """
     eval_out = os.path.join(trial_dir, "eval")
     cmd = [python, os.path.join(os.path.dirname(__file__), "evaluate.py"),
            "--ckpt", ckpt_path,
            "--dataset-dir", val_dataset_dir,
            "--out-dir", eval_out,
-           "--target-fpr", str(target_fpr)]
+           "--target-fpr", str(target_fpr),
+           "--include-picks", "--include-mdn-class"]
     log_path = os.path.join(trial_dir, "eval.log")
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu_id)}
     with open(log_path, "w") as logf:
@@ -250,13 +259,31 @@ def _read_evaluation_summary(trial_dir: str) -> Optional[Dict[str, Any]]:
     m = loaded[0] if isinstance(loaded, list) and loaded else loaded
     if not isinstance(m, dict):
         return None
-    return {
+    out = {
         "threshold": m.get("threshold"),
         "average_precision": m.get("average_precision"),
         "per_class_recall": m.get("per_class_recall"),
         "detection_at_threshold": m.get("detection_at_threshold"),
         "magnitude": m.get("magnitude"),
     }
+
+    picks = m.get("picks") or {}
+    if picks.get("available"):
+        rel = picks.get("reliability") or {}
+        diffs = [abs(v["observed"] - v["theoretical"]) for v in rel.values()]
+        out["pick_calibration_error"] = (sum(diffs) / len(diffs)) if diffs else None
+        out["pick_n_matched"] = picks.get("n_matched")
+        sep_recall = (picks.get("separation_curve") or {}).get("recall") or []
+        out["separation_recall_mean"] = (
+            sum(sep_recall) / len(sep_recall)) if sep_recall else None
+    else:
+        out["pick_calibration_error"] = None
+        out["separation_recall_mean"] = None
+
+    mdn = m.get("mdn_class") or {}
+    out["mdn_ece"] = mdn.get("ece") if mdn.get("available") else None
+
+    return out
 
 
 def _read_spotcheck_summary(trial_dir: str) -> Optional[Dict[str, Any]]:
@@ -283,13 +310,23 @@ def _read_spotcheck_summary(trial_dir: str) -> Optional[Dict[str, Any]]:
 def _objective_score(result: Dict[str, Any], objective: str) -> Optional[float]:
     """Compute a single number to rank trials by, given the objective name.
 
-    Available objectives:
-      * ``combined``         — best_score from training (whatever metric the
-                               trial used; default is the combined formula)
-      * ``acc_class``        — best validation class accuracy
-      * ``average_precision``— evaluation AP (event vs noise PR curve)
-      * ``dlf_recall``       — recall on the DLF catalog from the spot-check
-                               (only meaningful if spotcheck ran)
+    Available objectives (all "higher is better", so error/ECE-style metrics
+    are returned negated):
+      * ``combined``           — best_score from training (whatever metric
+                                 the trial used; default is the combined formula)
+      * ``acc_class``          — best validation class accuracy
+      * ``average_precision``  — evaluation AP (event vs noise PR curve)
+      * ``dlf_recall``         — recall on the DLF catalog from the spot-check
+                                 (only meaningful if spotcheck ran)
+      * ``pick_calibration``   — negative mean |observed-theoretical| coverage
+                                 (evaluate.metrics.pick_reliability); 0 = perfect.
+                                 None if the checkpoint has no pick_sequence head.
+      * ``separation_recall``  — mean recall across the separation-recall curve
+                                 (evaluate.metrics.separation_recall_curve) --
+                                 directly "can it tell two nearby events apart."
+      * ``mdn_calibration``    — negative MDN class-posterior ECE
+                                 (evaluate.posterior.mdn_class_reliability);
+                                 0 = perfect. None if no mdn_posterior head.
     """
     tr = result.get("training") or {}
     ev = result.get("evaluation") or {}
@@ -304,6 +341,14 @@ def _objective_score(result: Dict[str, Any], objective: str) -> Optional[float]:
     if objective == "dlf_recall":
         cats = sc.get("catalogs") or {}
         return (cats.get("dlf") or {}).get("recall")
+    if objective == "pick_calibration":
+        err = ev.get("pick_calibration_error")
+        return -err if err is not None else None
+    if objective == "separation_recall":
+        return ev.get("separation_recall_mean")
+    if objective == "mdn_calibration":
+        ece = ev.get("mdn_ece")
+        return -ece if ece is not None else None
     return None
 
 
@@ -331,8 +376,10 @@ def _format_report(sweep_cfg: Dict, results: List[Dict[str, Any]]) -> str:
     lines.append("")
 
     # Headline table -- pull out the columns we care most about
-    lines.append("| # | trial | best_ep | best_score | val acc_cls | val acc_det | AP | DLF recall | status |")
-    lines.append("|---|-------|---------|------------|-------------|-------------|-----|-----------|--------|")
+    lines.append("| # | trial | best_ep | best_score | val acc_cls | val acc_det | AP | "
+                 "pick cal.err | sep.recall | mdn ECE | DLF recall | status |")
+    lines.append("|---|-------|---------|------------|-------------|-------------|-----|"
+                 "-------------|------------|---------|-----------|--------|")
     for i, r in enumerate(ranked, 1):
         tr = r.get("training") or {}
         ev = r.get("evaluation") or {}
@@ -346,6 +393,9 @@ def _format_report(sweep_cfg: Dict, results: List[Dict[str, Any]]) -> str:
             f"| {_fmt(val.get('acc_class'))} "
             f"| {_fmt(val.get('acc_detect'))} "
             f"| {_fmt(ev.get('average_precision'))} "
+            f"| {_fmt(ev.get('pick_calibration_error'))} "
+            f"| {_fmt(ev.get('separation_recall_mean'))} "
+            f"| {_fmt(ev.get('mdn_ece'))} "
             f"| {_fmt(dlf.get('recall'))} "
             f"| {r.get('status', '-')} |"
         )

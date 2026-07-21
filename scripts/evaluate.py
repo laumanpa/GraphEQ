@@ -17,11 +17,15 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import numpy as np
 import torch
 
 from grapheq._config import load, get, resolve_device
 from grapheq.evaluate.metrics import evaluate_one, print_summary
-from grapheq.evaluate.plots import plot_confusion, plot_detection_vs_snr, plot_pr
+from grapheq.evaluate.plots import (
+    plot_confusion, plot_detection_vs_snr, plot_pr,
+    plot_pick_reliability, plot_separation_recall, plot_mdn_calibration,
+)
 
 
 def _train_subprocess(dataset_dir, layers, out_ckpt, epochs, batch_size,
@@ -55,6 +59,17 @@ def main(argv=None):
     g.add_argument("--batch-size",  type=int,   default=None)
     g.add_argument("--target-fpr",  type=float, default=None)
     g.add_argument("--device",      default=None)
+    g.add_argument("--include-picks", action="store_true", default=None,
+                   help="Also run pick_sequence calibration (reliability, "
+                        "residuals, temperature) -- requires a checkpoint "
+                        "with the pick_sequence head.")
+    g.add_argument("--include-mdn-class", action="store_true", default=None,
+                   help="Also run MDN class-posterior calibration (ECE) -- "
+                        "requires a checkpoint with the mdn_posterior head.")
+    g.add_argument("--dt",          type=float, default=None,
+                   help="Sampling interval (s) -- only used to convert bins "
+                        "to seconds for --include-picks' separation curve. "
+                        "0.025 = 40Hz, this project's convention.")
     # Ablation-only overrides
     g.add_argument("--epochs",      type=int,   default=None)
     g.add_argument("--layers",      type=int,   default=None)
@@ -81,6 +96,9 @@ def main(argv=None):
     batch_size  = o("batch_size",  args.batch_size,  32)
     target_fpr  = o("target_fpr",  args.target_fpr,  0.01)
     device      = resolve_device(o("device", args.device, "auto"))
+    include_picks     = o("include_picks",     args.include_picks,     False)
+    include_mdn_class = o("include_mdn_class", args.include_mdn_class, False)
+    dt                = o("dt",                args.dt,                0.025)
     epochs      = o("epochs",      args.epochs,      40)
     layers      = o("layers",      args.layers,      3)
     aux_weight  = o("aux_weight",  args.aux_weight,  0.2)
@@ -112,14 +130,28 @@ def main(argv=None):
             runs.append(("Model B", compare))
 
     summaries, snr_curves, mag_curves, pr_curves, cms = [], {}, {}, {}, {}
+    pick_reliability_curves, separation_curves, mdn_curves = {}, {}, {}
     for name, ck in runs:
-        s, viz = evaluate_one(ck, dataset_dir, device, batch_size, target_fpr, name)
+        s, viz = evaluate_one(ck, dataset_dir, device, batch_size, target_fpr, name,
+                              include_picks=include_picks,
+                              include_mdn_class=include_mdn_class, dt=dt)
         print_summary(s)
         summaries.append(s)
         snr_curves[name] = viz["snr_curve"]
         mag_curves[name] = viz["mag_curve"]
         pr_curves[name]  = viz["pr"]
         cms[name]        = viz["cm"]
+
+        pk = s.get("picks")
+        if pk and pk.get("available"):
+            pick_reliability_curves[name] = pk["reliability"]
+            sep = pk["separation_curve"]
+            separation_curves[name] = (np.array(sep["centers_s"]),
+                                       np.array(sep["recall"]),
+                                       np.array(sep["counts"]))
+        mc = s.get("mdn_class")
+        if mc and mc.get("available"):
+            mdn_curves[name] = mc
 
     for name, cm in cms.items():
         safe = name.replace(" ", "_").replace("(", "").replace(")", "").replace("=", "")
@@ -134,6 +166,15 @@ def main(argv=None):
             os.path.join(out_dir, "detection_vs_magnitude.png"),
             thr_info="(vs. magnitude)")
     plot_pr(pr_curves, os.path.join(out_dir, "pr_curve.png"))
+
+    if pick_reliability_curves:
+        plot_pick_reliability(pick_reliability_curves,
+                              os.path.join(out_dir, "pick_reliability.png"))
+        plot_separation_recall(separation_curves,
+                               os.path.join(out_dir, "separation_recall.png"))
+    if mdn_curves:
+        plot_mdn_calibration(mdn_curves,
+                             os.path.join(out_dir, "mdn_calibration.png"))
 
     with open(os.path.join(out_dir, "metrics.json"), "w") as fh:
         json.dump(summaries, fh, indent=2)

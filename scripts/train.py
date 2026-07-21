@@ -139,6 +139,8 @@ def main(argv=None):
     # Derived convenience flag (used for display and loss-term construction)
     use_mag = any((h["name"] if isinstance(h, dict) else h) == "magnitude"
                   for h in head_specs)
+    use_pick_seq = any((h["name"] if isinstance(h, dict) else h) == "pick_sequence"
+                       for h in head_specs)
     epochs       = o("training", "epochs",            args.epochs,            30)
     batch_size   = o("training", "batch_size",        args.batch_size,        16)
     lr           = o("training", "lr",                args.lr,                1e-3)
@@ -343,6 +345,9 @@ def main(argv=None):
                 mag_str = (f"  mag_mae [yellow]{tr['mag_mae']:.2f}[/yellow]/"
                            f"[yellow]{va['mag_mae']:.2f}[/yellow]"
                            if use_mag else "")
+                pick_str = (f"  pick_nll [magenta]{tr.get('loss_pick_seq_nll', 0.0):.3f}[/magenta]/"
+                           f"[magenta]{va.get('loss_pick_seq_nll', 0.0):.3f}[/magenta]"
+                           if use_pick_seq else "")
                 saved_str = "  [bold green]** best **[/bold green]" if saved else ""
                 console.print(
                     f"Ep [bold]{ep:3d}[/bold]  "
@@ -352,7 +357,7 @@ def main(argv=None):
                     f"val loss [cyan]{va['loss']:.3f}[/cyan] "
                     f"acc_cls [cyan]{va['acc_class']:.3f}[/cyan] "
                     f"acc_det [bold cyan]{va['acc_detect']:.3f}[/bold cyan]"
-                    f"{mag_str}{saved_str}"
+                    f"{mag_str}{pick_str}{saved_str}"
                 )
         console.print(Panel(
             f"[bold green]Best val {best_metric} = {best_val:.3f}[/bold green] "
@@ -378,10 +383,13 @@ def main(argv=None):
                     scheduler.step()
             mag_str = (f" mag_mae {tr['mag_mae']:.2f}/{va['mag_mae']:.2f}"
                        if use_mag else "")
+            pick_str = (f" pick_nll {tr.get('loss_pick_seq_nll', 0.0):.3f}/"
+                       f"{va.get('loss_pick_seq_nll', 0.0):.3f}"
+                       if use_pick_seq else "")
             print(f"ep {ep:3d} | train loss {tr['loss']:.3f} "
                   f"acc_cls {tr['acc_class']:.3f} acc_det {tr['acc_detect']:.3f} "
                   f"|| val loss {va['loss']:.3f} acc_cls {va['acc_class']:.3f} "
-                  f"acc_det {va['acc_detect']:.3f}{mag_str}")
+                  f"acc_det {va['acc_detect']:.3f}{mag_str}{pick_str}")
             cur_score = _score(va, best_metric)
             saved = cur_score > best_val
             if saved:

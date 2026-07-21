@@ -124,10 +124,22 @@ def mdn_class_posterior(
 ) -> torch.Tensor:
     """Estimate p(c | d) by MC integration over the MDN posterior.
 
-    Implements Eq. (17):  p(c | d) ≈ mean_s 𝟙[ ϑ^(s) ∈ R_c ]
+    Implements Eq. (17):  p(c | d) ≈ mean_s 𝟙[ ϑ^(s) ∈ R_c ], with one
+    correction to the naive reading of that formula: R_c must partition the
+    parameter space for this to be a proper probability. CLASS_REGIONS'
+    boxes are NOT disjoint by construction (e.g. DLF's box is fully nested
+    inside HYBRID's on every shared dimension in this project's synthesis
+    parameterisation -- verified empirically, not just in the nominal
+    ranges) -- so checking each region independently double-counts samples
+    that land in an overlap, inflating whichever class's box happens to be
+    bigger regardless of model quality.
 
-    NOISE probability is computed as the complement so that probabilities
-    sum to 1.
+    Each MC sample is instead assigned to at most ONE region: the smallest
+    (most specific) region it falls inside, following the standard
+    most-specific-match convention for nested categories. A sample matching
+    no region counts toward NOISE. This makes R_c a true partition, so
+    probabilities are automatically normalised (the final divide is now
+    just float-precision cleanup, not compensating for overlap).
 
     Args:
         pi, mu, logvar : MDN head outputs — shapes (B,K), (B,K,D), (B,K,D).
@@ -144,29 +156,45 @@ def mdn_class_posterior(
         regions = CLASS_REGIONS
 
     samples = sample_mdn(pi, mu, logvar, n_samples)    # (B, n_samples, D)
-    B = samples.shape[0]
+    B, n_samp = samples.shape[0], samples.shape[1]
     n_classes = len(class_order)
+    event_classes = [c for c in class_order if c != "NOISE"]
 
-    probs = torch.zeros(B, n_classes, device=pi.device)
-
-    for ci, cls in enumerate(class_order):
-        if cls == "NOISE":
-            continue  # filled as complement below
+    masks, volumes = [], []
+    for cls in event_classes:
         region = regions.get(cls, {})
-        mask = torch.ones(B, n_samples, dtype=torch.bool, device=samples.device)
+        mask = torch.ones(B, n_samp, dtype=torch.bool, device=samples.device)
+        vol = 1.0
         for param_name, (lo, hi) in region.items():
             idx = PARAM_IDX[param_name]
             v = samples[:, :, idx]
             mask &= (v >= lo) & (v <= hi)
-        probs[:, ci] = mask.float().mean(dim=1)
+            vol *= max(float(hi - lo), 1e-12)
+        masks.append(mask)
+        volumes.append(vol)
 
-    # NOISE = probability not captured by any event class region
+    probs = torch.zeros(B, n_classes, device=pi.device)
+    if event_classes:
+        mask_stack = torch.stack(masks, dim=0)                      # (C, B, S)
+        vol_stack = torch.tensor(volumes, device=samples.device).view(-1, 1, 1)
+        # Smallest matching region wins: rank non-matches as +inf so argmin
+        # only ever picks among regions the sample actually falls inside.
+        vol_masked = torch.where(mask_stack, vol_stack,
+                                 torch.full_like(vol_stack.expand_as(mask_stack), float("inf")))
+        matched_any = mask_stack.any(dim=0)                          # (B, S)
+        best = vol_masked.argmin(dim=0)                              # (B, S)
+        for ci_local, cls in enumerate(event_classes):
+            ci = class_order.index(cls)
+            assigned = matched_any & (best == ci_local)
+            probs[:, ci] = assigned.float().mean(dim=1)
+    else:
+        matched_any = torch.zeros(B, n_samp, dtype=torch.bool, device=samples.device)
+
     if "NOISE" in class_order:
         noise_ci = class_order.index("NOISE")
-        event_sum = probs.sum(dim=1)  # NOISE column is still 0 here
-        probs[:, noise_ci] = (1.0 - event_sum).clamp(min=0.0)
+        probs[:, noise_ci] = (~matched_any).float().mean(dim=1)
 
-    # Renormalise (small floating-point deviations from overlapping regions)
+    # Float-precision cleanup only -- rows already sum to ~1 by construction.
     total = probs.sum(dim=1, keepdim=True).clamp(min=1e-8)
     return probs / total
 
@@ -221,3 +249,60 @@ def mdn_class_posterior_np(
                                     n_samples=n_samples,
                                     class_order=class_order)
     return probs.cpu().numpy()
+
+
+# ---------------------------------------------------------------------------
+# Calibration check for the MDN-derived class posterior
+# ---------------------------------------------------------------------------
+
+def mdn_class_reliability(true_y: np.ndarray, probs: np.ndarray,
+                          n_bins: int = 10) -> Dict[str, object]:
+    """Confidence-calibration check for MDN-derived class posteriors (ECE).
+
+    "classification without a classifier" (Eq. 17) only earns the trust the
+    ``classify`` head's discrete softmax doesn't automatically get if its
+    probabilities are themselves calibrated -- this is the check for that,
+    analogous to ``evaluate.metrics.pick_reliability`` but for
+    ``mdn_class_posterior`` output instead of pick sigma.
+
+    For each event, "confidence" is the posterior's own top probability
+    (whichever class it assigns the most mass) and "correct" is whether
+    that class matches ``true_y``. Bins events by confidence and compares
+    each bin's empirical accuracy against its mean confidence -- a
+    well-calibrated posterior has accuracy ≈ confidence in every bin.
+
+    Args:
+        true_y: (N,) integer class indices, same ordering as ``class_order``
+            passed to ``mdn_class_posterior`` (default: ``CLASS_ORDER``,
+            which matches ``data.schema.CLASSES``).
+        probs:  (N, n_classes) posterior probabilities, e.g. from
+            ``evaluate.metrics.collect_mdn_class_probs``.
+
+    Returns:
+        ``{"bins": [{"lo","hi","accuracy","mean_confidence","n"}, ...],
+        "ece": float, "n": int}``. ``ece`` (Expected Calibration Error) is
+        the bin-size-weighted mean ``|accuracy - mean_confidence|`` --
+        0 is perfect, and values well above ~0.05-0.1 mean the posterior's
+        probabilities shouldn't be read at face value.
+    """
+    pred = probs.argmax(axis=1)
+    conf = probs.max(axis=1)
+    correct = (pred == true_y).astype(np.float64)
+
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    n = len(true_y)
+    bins = []
+    ece = 0.0
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        m = ((conf >= lo) & (conf < hi) if i < n_bins - 1
+             else (conf >= lo) & (conf <= hi))
+        if not m.any():
+            continue
+        acc = float(correct[m].mean())
+        mean_conf = float(conf[m].mean())
+        bins.append({"lo": float(lo), "hi": float(hi), "accuracy": acc,
+                     "mean_confidence": mean_conf, "n": int(m.sum())})
+        ece += (float(m.sum()) / max(n, 1)) * abs(acc - mean_conf)
+
+    return {"bins": bins, "ece": float(ece), "n": int(n)}

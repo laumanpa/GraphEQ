@@ -65,3 +65,85 @@ def plot_pr(curves: Dict[str, Tuple], out_path: str) -> None:
     fig.tight_layout()
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
+
+
+def plot_pick_reliability(curves: Dict[str, dict], out_path: str) -> None:
+    """Reliability diagram for pick sigma: observed vs. nominal Gaussian
+    coverage at k=0.5,1,2,3 (``evaluate.metrics.pick_reliability`` output,
+    one dict per named run). Below the y=x diagonal means overconfident sigma.
+    """
+    fig, ax = plt.subplots(figsize=(5.2, 4.8))
+    ax.plot([0, 1], [0, 1], ls="--", c="gray", lw=1.0, zorder=1, label="perfect calibration")
+    for name, rel in curves.items():
+        if not rel:
+            continue
+        pts = sorted(rel.items(), key=lambda kv: kv[1]["theoretical"])
+        xs = [v["theoretical"] for _, v in pts]
+        ys = [v["observed"] for _, v in pts]
+        ax.plot(xs, ys, marker="o", lw=1.6, zorder=2, label=name)
+    ax.set_xlabel("Nominal Gaussian coverage")
+    ax.set_ylabel("Observed coverage")
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_aspect("equal")
+    ax.set_title("Pick sigma reliability")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def plot_separation_recall(curves: Dict[str, Tuple], out_path: str) -> None:
+    """Recall of two true onsets at one station vs. their time separation
+    (``evaluate.metrics.separation_recall_curve`` output, ``(centers_s,
+    recall, counts)`` per named run) -- the direct measure of "can the
+    model tell two nearby events apart."
+    """
+    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    for name, (centers, recall, counts) in curves.items():
+        if len(centers) == 0:
+            continue
+        ax.plot(centers, recall, marker="o", label=name)
+    ax.set_xlabel("True separation between two onsets [s]")
+    ax.set_ylabel("Recall (both picks matched)")
+    ax.set_ylim(-0.02, 1.02)
+    ax.axhline(0.5, ls=":", c="gray", lw=0.8)
+    ax.set_title("Separation recall (pick_sequence)")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def plot_mdn_calibration(curves: Dict[str, dict], out_path: str) -> None:
+    """Confidence-calibration reliability diagram for the MDN class
+    posterior (``evaluate.posterior.mdn_class_reliability`` output, one
+    dict with ``bins``/``ece`` per named run). Point size scales with bin
+    count so sparsely-populated confidence bins read as less certain.
+    """
+    fig, ax = plt.subplots(figsize=(5.2, 4.8))
+    ax.plot([0, 1], [0, 1], ls="--", c="gray", lw=1.0, zorder=1, label="perfect calibration")
+    for name, mc in curves.items():
+        bins = mc.get("bins") if mc else None
+        if not bins:
+            continue
+        xs = [b["mean_confidence"] for b in bins]
+        ys = [b["accuracy"] for b in bins]
+        ns = np.array([b["n"] for b in bins], dtype=float)
+        sizes = 20.0 + 80.0 * (ns / max(ns.max(), 1.0))
+        ax.plot(xs, ys, lw=1.2, zorder=2, alpha=0.6,
+               label=f"{name} (ECE={mc['ece']:.3f})")
+        ax.scatter(xs, ys, s=sizes, zorder=3)
+    ax.set_xlabel("Mean predicted confidence")
+    ax.set_ylabel("Empirical accuracy")
+    ax.set_xlim(-0.02, 1.02)
+    ax.set_ylim(-0.02, 1.02)
+    ax.set_aspect("equal")
+    ax.set_title("MDN class-posterior calibration")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)

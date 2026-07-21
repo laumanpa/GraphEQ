@@ -36,13 +36,18 @@ and return a **scalar** ``torch.Tensor`` on the same device as the model.
     ``node_onset``  (N,) or None   — predicted P-onset fractions
     ``mag_pred``    (B,) or None   — predicted magnitude
     ``mag_logvar``  (B,) or None   — log-variance for magnitude
+    ``pick_logit``  (N, T') or None — per-bin onset logit (pick_sequence head)
+    ``pick_offset`` (N, T') or None — sub-bin offset, [-0.5, 0.5]
+    ``pick_logvar`` (N, T') or None — log-variance of the offset
 
 ``batch`` keys (selected):
-    ``y``           (B,) long      — class labels
-    ``node_p``      (N,)           — target P-onset fractions
-    ``node_mask``   (N,) bool      — valid P-onset mask
-    ``mag``         (B,)           — target magnitude
-    ``mag_mask``    (B,) bool      — valid magnitude mask
+    ``y``              (B,) long      — class labels
+    ``node_p``         (N,)           — target P-onset fractions
+    ``node_mask``       (N,) bool     — valid P-onset mask
+    ``node_picks``      (N, K) float  — target onset bin positions, NaN=unused
+    ``node_pick_mask``  (N, K) bool   — valid pick mask
+    ``mag``            (B,)           — target magnitude
+    ``mag_mask``       (B,) bool      — valid magnitude mask
 """
 from __future__ import annotations
 
@@ -93,6 +98,56 @@ def p_onset_mse_loss(outputs: dict, batch: dict) -> torch.Tensor:
     if not mask.any():
         return torch.tensor(0.0, device=outputs["logits"].device)
     return F.mse_loss(node_onset[mask], batch["node_p"][mask])
+
+
+@register("loss", "pick_seq_nll")
+def pick_seq_nll_loss(outputs: dict, batch: dict,
+                      sigma_label_bins: float = 1.25,
+                      focal_gamma: float = 2.0,
+                      w_offset: float = 0.3, **_) -> torch.Tensor:
+    """Time-resolved onset detection + sub-bin offset loss for ``pick_sequence``.
+
+    batch["node_picks"]:      (N, K) true onset bin positions (NaN = unused)
+    batch["node_pick_mask"]:  (N, K) bool
+
+    Target sequence uses the ELEMENT-WISE MAX (not sum) of the per-pick
+    Gaussian kernels: summing would push the target above 1 wherever two
+    picks are close together, which makes the BCE target inconsistent (a
+    probability > 1). Detection uses focal BCE because true bins are rare
+    (~1-2% of bins at sigma_label_bins ~= 1.25) -- plain BCE collapses to the
+    always-negative prediction under that imbalance. The offset term is a
+    heteroscedastic Gaussian NLL evaluated only at the (rounded) true bins.
+    """
+    logit = outputs.get("pick_logit")
+    if logit is None:
+        return torch.tensor(0.0, device=outputs["logits"].device)
+    picks = batch["node_picks"]           # (N, K)
+    pmask = batch["node_pick_mask"]       # (N, K) bool
+    dev = logit.device
+    N, Tp = logit.shape
+
+    grid = torch.arange(Tp, device=dev, dtype=torch.float32).view(1, 1, Tp)
+    mu = torch.nan_to_num(picks, nan=-1.0e6).unsqueeze(-1)          # (N, K, 1)
+    kernel = torch.exp(-0.5 * ((grid - mu) / sigma_label_bins) ** 2)
+    kernel = kernel * pmask.unsqueeze(-1).float()
+    target = kernel.amax(dim=1).clamp(0.0, 1.0)                     # (N, T')
+
+    bce = F.binary_cross_entropy_with_logits(logit, target, reduction="none")
+    p_t = torch.exp(-bce)
+    l_det = ((1 - p_t) ** focal_gamma * bce).mean()
+
+    if pmask.any():
+        idx = picks[pmask]                                          # (M,)
+        b = idx.round().long().clamp(0, Tp - 1)
+        row = torch.nonzero(pmask, as_tuple=True)[0]
+        d = idx - b.float()
+        mu_o = outputs["pick_offset"][row, b]
+        lv_o = outputs["pick_logvar"][row, b]
+        l_off = 0.5 * (lv_o + (d - mu_o).pow(2) * torch.exp(-lv_o)).mean()
+    else:
+        l_off = torch.tensor(0.0, device=dev)
+
+    return l_det + w_offset * l_off
 
 
 @register("loss", "detect_bce")

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import torch.utils.data
 
-from .schema import Graph, CLASSES, CLASS_TO_IDX, SCHEMA_VERSION
+from .schema import Graph, CLASSES, CLASS_TO_IDX, SCHEMA_VERSION, K_MAX_PICKS
 from .stf_summary import compute_stf_summary
 from .. import registry as _reg
 # Importing features triggers all built-in edge/node registrations
@@ -38,6 +38,25 @@ except ImportError:
 # Default edge feature list (no coherence).  Users add "coherence_cc" to enable.
 DEFAULT_EDGE_FEATURES = ["geodesic"]
 DEFAULT_NODE_NORMALIZER = "waveform_mad"
+
+# Total temporal downsampling of the default WaveEncoder (4 conv blocks, stride 2
+# each -> 2**4 = 16).  Used to convert pick times (samples) to the encoder's
+# output bin units for node_picks.  Must be updated if the encoder's `hidden`
+# tuple length changes (see models/encoders.py::WaveEncoder).
+T_PRIME_STRIDE = 16
+
+
+def _phase_list(phases: dict, sta: str) -> List[dict]:
+    """Return the list of phase-pick dicts for one station.
+
+    Accepts both the legacy single-dict format (``{"tP":.., "tS":..}``) and the
+    multi-source list format (``[{"tP":.., "tS":.., "src":0}, ...]``) written by
+    ``synthesis.generate_event``, so cached/older catalogs stay loadable.
+    """
+    v = phases.get(sta)
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
 
 # ---------------------------------------------------------------------------
 # Graph disk cache
@@ -148,8 +167,8 @@ def build_graph_from_arrays(
     # Deterministic station shuffling per event so the model never sees a
     # fixed station order.  In inference (no event_id), the same shuffle
     # would not matter, but we keep the code path identical.
-    rng_local = np.random.default_rng(
-        abs(hash(label.get("event_id", ""))) % (2**32))
+    _eid_hash = hashlib.md5(str(label.get("event_id", "")).encode()).hexdigest()
+    rng_local = np.random.default_rng(int(_eid_hash, 16) % (2**32))
     rng_local.shuffle(stas)
 
     norm_fn = _reg.lookup("node_normalizer", node_normalizer)
@@ -187,18 +206,42 @@ def build_graph_from_arrays(
     phases = label.get("phases_rel_source_s", {}) or {}
     if t_start is not None:
         for k, s in enumerate(stas):
-            tp = phases.get(s, {}).get("tP", None)
-            if tp is None:
+            plist = [p for p in _phase_list(phases, s) if p.get("tP") is not None]
+            if not plist:
                 continue
+            tp = min(p["tP"] for p in plist)   # earliest arrival (any source)
             frac = (tp - t_start) / (T * dt)
             if 0.0 <= frac <= 1.0:
                 node_p[k] = frac
                 node_mask[k] = True
 
+    # Multi-event picks: up to K_MAX_PICKS onsets per station, in encoder-output
+    # bin units. Times, not a pre-rendered target sequence, are cached — sigma_label
+    # is a loss hyperparameter and must stay tunable without a cache rebuild.
+    node_picks = torch.full((len(stas), K_MAX_PICKS), float("nan"))
+    node_pick_mask = torch.zeros((len(stas), K_MAX_PICKS), dtype=torch.bool)
+    if t_start is not None:
+        dt_bin = dt * T_PRIME_STRIDE
+        n_bins = T / T_PRIME_STRIDE
+        for k, s in enumerate(stas):
+            plist = sorted(
+                (p for p in _phase_list(phases, s) if p.get("tP") is not None),
+                key=lambda p: p["tP"])
+            j = 0
+            for p in plist:
+                if j >= K_MAX_PICKS:
+                    break
+                b = (p["tP"] - t_start) / dt_bin
+                if 0.0 <= b <= n_bins - 1:
+                    node_picks[k, j] = b
+                    node_pick_mask[k, j] = True
+                    j += 1
+
     # Magnitude side-channel: (log10(sigma), log10(dist_m)) per node.
     dists = []
     for s in stas:
-        d = phases.get(s, {}).get("dist_m", None)
+        plist = _phase_list(phases, s)
+        d = plist[0].get("dist_m") if plist else None
         if d is None:
             d = stations_meta.get(s, {}).get("dist_m", None)
         dists.append(float(d) if d is not None else None)
@@ -253,6 +296,7 @@ def build_graph_from_arrays(
     return Graph(x=x, edge_index=edge_index, edge_attr=edge_attr, y=y,
                  node_p=node_p, node_mask=node_mask,
                  node_amp=node_amp, mag=mag_val, mag_valid=mag_valid,
+                 node_picks=node_picks, node_pick_mask=node_pick_mask,
                  stf_fc=stf_stats["fc_hz"],
                  stf_n=stf_stats["n_falloff"],
                  stf_dur=stf_stats["dur_s"],
@@ -479,6 +523,7 @@ def collate_graphs(batch: List[Graph]) -> dict:
     xs, edge_indices, edge_attrs = [], [], []
     ys, node_ps, node_masks, batch_idx = [], [], [], []
     node_amps, mags, mag_masks = [], [], []
+    node_picks_l, node_pick_masks_l = [], []
     stf_fc_l, stf_n_l, stf_dur_l, stf_centroid_l, stf_complex_l = [], [], [], [], []
     stf_mask_l = []
     src_depth_l, src_clvd_l, src_iso_l, src_mask_l = [], [], [], []
@@ -492,6 +537,8 @@ def collate_graphs(batch: List[Graph]) -> dict:
         node_ps.append(g.node_p)
         node_masks.append(g.node_mask)
         node_amps.append(g.node_amp)
+        node_picks_l.append(g.node_picks)
+        node_pick_masks_l.append(g.node_pick_mask)
         mags.append(g.mag if g.mag_valid else 0.0)
         mag_masks.append(bool(g.mag_valid))
         batch_idx.append(torch.full((n,), gi, dtype=torch.long))
@@ -556,6 +603,8 @@ def collate_graphs(batch: List[Graph]) -> dict:
         "node_p": torch.cat(node_ps, 0),
         "node_mask": torch.cat(node_masks, 0),
         "node_amp": torch.cat(node_amps, 0),
+        "node_picks": torch.cat(node_picks_l, 0),
+        "node_pick_mask": torch.cat(node_pick_masks_l, 0),
         "mag": torch.tensor(mags, dtype=torch.float32),
         "mag_mask": torch.tensor(mag_masks, dtype=torch.bool),
         "batch": torch.cat(batch_idx, 0),

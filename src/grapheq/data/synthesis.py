@@ -154,6 +154,20 @@ class GenConfig:
     # training (~ 5 %), causing a distribution shift on real sliding-window data.
     onset_frac_range: Tuple[float, float] = (0.10, 0.80)
 
+    # Multi-event windows: draw more than one source into the same window so
+    # the network sees overlapping onsets during training (without this, a
+    # scalar/window-collapsed onset head has literally never seen two events
+    # close together, so "merge nearby events" is correctly-learned behaviour,
+    # not a bug). Sources beyond the first are additional, independent draws
+    # placed at a random offset from the previous source's onset and scaled by
+    # a random moment ratio; class usually (but not always) matches the first
+    # source's class.
+    n_sources_probs: Dict[int, float] = field(default_factory=lambda: {
+        1: 0.55, 2: 0.30, 3: 0.15})
+    inter_event_dt_s: Tuple[float, float] = (1.0, 60.0)
+    amp_ratio_log10: Tuple[float, float] = (-1.0, 0.0)
+    multi_source_same_class: float = 0.8
+
     # Noise / SNR
     # Lower bound extended well below 0 dB so the training set contains events
     # genuinely buried in the noise — the regime where "uncertain" is correct
@@ -464,10 +478,6 @@ def apply_site_response(traces, rng,
 # Single event generation
 # ---------------------------------------------------------------------------
 
-def _f(x):
-    return None if x is None else float(x)
-
-
 def rng_choice(rng, items, weights):
     r = rng.random()
     acc = 0.0
@@ -483,8 +493,22 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
                    noise_pool: Optional[RealNoisePool] = None,
                    station_overrides: Optional[List[Dict[str, Any]]] = None,
                    stf_family: Optional[str] = None):
-    """Generate a single synthetic event.  Returns (data, chan_codes, sta_meta, dt, label)
-    or None on failure.
+    """Generate a single synthetic event window, possibly with several
+    overlapping sources.  Returns (data, chan_codes, sta_meta, dt, label) or
+    None on failure.
+
+    Multi-source windows (``cfg.n_sources_probs``)
+        Sources beyond the first are independent draws (own class/depth/
+        magnitude/mechanism/STF), offset from the *previous* source's onset by
+        a random ``cfg.inter_event_dt_s`` and scaled by a random
+        ``cfg.amp_ratio_log10`` moment ratio.  Sources are superposed via
+        Pyrocko's native ``Source.time`` offset — linear elastic superposition
+        with the engine's own sub-sample interpolation, not a manual
+        trace-shift-and-add — so no resampling artefacts are introduced.  The
+        window (``t_start``/``t_end``) is anchored on the *first* source only,
+        exactly as in the single-source case; later sources may land partly or
+        fully outside that window (overlapping / partially-cut-off events are
+        part of the training distribution, not an edge case to avoid).
 
     station_overrides
         Optional explicit list of ``{"sta", "lat", "lon"}`` dicts.  When given,
@@ -500,50 +524,90 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
         ``cfg``) are still drawn/sampled as usual; narrow those ranges to a
         single value (``lo == hi``) for a fully deterministic STF.
     """
-    classes = list(cfg.class_weights.keys())
-    weights = np.array([cfg.class_weights[c] for c in classes], float)
-    weights /= weights.sum()
-    ev_class = rng_choice(rng, classes, weights)
-
-    dmin, dmax = cfg.depth_ranges[ev_class]
-    depth = rng.uniform(dmin, dmax)
-    mag = rng.uniform(*cfg.mag_ranges[ev_class])
-    M0 = pmt.magnitude_to_moment(mag)
-
-    strike, dip, rake = sample_orientation(rng, ev_class, cfg)
-    f_clvd = rng.uniform(*cfg.clvd_frac[ev_class])
-    f_iso = rng.uniform(*cfg.iso_frac[ev_class])
-    mt = composite_moment_tensor(pmt, strike, dip, rake, M0, f_clvd, f_iso,
-                                 clvd_on_t=bool(rng.random() < 0.5))
-    mnn, mee, mdd, mne, mnd, med = mt.m6()
-
     if station_overrides is not None:
         targets, sta_meta = make_targets_from_stations(gf, od, cfg, store_id,
                                                         station_overrides)
     else:
         targets, sta_meta = make_targets(gf, od, rng, cfg, store_id)
 
-    # Phase picks and window placement are computed *before* GF synthesis —
-    # not just for the coda's tP reference, but because they decide each
-    # target's tmin/tmax (see below). Without explicit tmin/tmax, the GF
-    # engine derives the synthesis window from the store's "begin"/"end"
-    # phase shortcuts (typically ~[P-0.5s, 2*P_time]), which is far shorter
-    # than cfg.window_s and silently truncates everything beyond it —
-    # including the S arrival for most stations, and the deliberately
-    # randomised onset_frac placement, which then no longer matches the
-    # actual (truncated) trace length once traces get clipped to the
-    # shortest one across the event in the data-stacking step further down.
-    sta_phase = {}
-    first_p = np.inf
-    for m in sta_meta:
-        d = np.hypot(*od.latlon_to_ne(cfg.lat0, cfg.lon0, m["lat"], m["lon"]))
-        tP, tS = pick_phase_time(store, depth, float(d))
-        sta_phase[m["sta"]] = {"tP": _f(tP), "tS": _f(tS), "dist_m": m["dist_m"]}
-        if tP is not None:
-            first_p = min(first_p, tP)
-    if not np.isfinite(first_p):
-        first_p = 0.0
+    # Station distances only depend on network geometry, shared by every
+    # source in this window (they all hit the same array).
+    dist_by_sta = {
+        m["sta"]: float(np.hypot(*od.latlon_to_ne(cfg.lat0, cfg.lon0,
+                                                   m["lat"], m["lon"])))
+        for m in sta_meta
+    }
 
+    classes = list(cfg.class_weights.keys())
+    class_w = np.array([cfg.class_weights[c] for c in classes], float)
+    class_w /= class_w.sum()
+
+    n_choices = sorted(cfg.n_sources_probs.keys())
+    n_w = np.array([cfg.n_sources_probs[k] for k in n_choices], float)
+    n_w /= n_w.sum()
+    n_src = int(rng_choice(rng, n_choices, n_w))
+
+    # ---- Pass 1: sample per-source parameters + phase picks (no GF calls) --
+    # Phase picks have to be known before the window is placed (see below),
+    # and the window has to be placed before any GF synthesis call, because
+    # without explicit target tmin/tmax the GF engine derives the synthesis
+    # window from the store's "begin"/"end" phase shortcuts (~[P-0.5s,
+    # 2*P_time]), far shorter than cfg.window_s, silently truncating the
+    # deliberately-randomised onset_frac placement and the S arrival for most
+    # stations.
+    src_specs: List[Dict[str, Any]] = []
+    cumulative_dt = 0.0
+    primary_class = None
+    for k in range(n_src):
+        if k == 0:
+            ev_class = rng_choice(rng, classes, class_w)
+            primary_class = ev_class
+            src_time = 0.0
+        else:
+            cumulative_dt += rng.uniform(*cfg.inter_event_dt_s)
+            src_time = cumulative_dt
+            ev_class = (primary_class
+                       if rng.random() < cfg.multi_source_same_class
+                       else rng_choice(rng, classes, class_w))
+
+        dmin, dmax = cfg.depth_ranges[ev_class]
+        depth = rng.uniform(dmin, dmax)
+        mag = rng.uniform(*cfg.mag_ranges[ev_class])
+        M0 = pmt.magnitude_to_moment(mag)
+        amp_ratio = 1.0 if k == 0 else 10.0 ** rng.uniform(*cfg.amp_ratio_log10)
+
+        strike, dip, rake = sample_orientation(rng, ev_class, cfg)
+        f_clvd = rng.uniform(*cfg.clvd_frac[ev_class])
+        f_iso = rng.uniform(*cfg.iso_frac[ev_class])
+        mt = composite_moment_tensor(pmt, strike, dip, rake, M0, f_clvd, f_iso,
+                                     clvd_on_t=bool(rng.random() < 0.5))
+
+        phase_k: Dict[str, dict] = {}
+        first_p_k = np.inf
+        for sta, dist in dist_by_sta.items():
+            tP, tS = pick_phase_time(store, depth, dist)
+            tP_abs = None if tP is None else float(src_time + tP)
+            tS_abs = None if tS is None else float(src_time + tS)
+            phase_k[sta] = {"tP": tP_abs, "tS": tS_abs, "dist_m": dist, "src": k}
+            if tP_abs is not None:
+                first_p_k = min(first_p_k, tP_abs)
+
+        stf, stf_params = sample_stf(
+            gf, rng, ev_class, cfg,
+            mix={stf_family: 1.0} if stf_family else None)
+
+        src_specs.append({
+            "class": ev_class, "depth": depth, "mag": mag, "M0": M0,
+            "amp_ratio": amp_ratio, "strike": strike, "dip": dip, "rake": rake,
+            "clvd": f_clvd, "iso": f_iso, "mt": mt, "stf": stf,
+            "stf_params": stf_params, "src_time": src_time, "phase": phase_k,
+            "first_p": (first_p_k if np.isfinite(first_p_k) else None),
+        })
+
+    # ---- Window placement: anchored on the primary (first) source ----------
+    first_p = src_specs[0]["first_p"]
+    if first_p is None:
+        first_p = 0.0
     onset_frac = rng.uniform(*cfg.onset_frac_range)
     t_start = first_p - onset_frac * cfg.window_s
     t_end = t_start + cfg.window_s
@@ -551,58 +615,85 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
         tgt.tmin = float(t_start)
         tgt.tmax = float(t_end)
 
-    stf, stf_params = sample_stf(
-        gf, rng, ev_class, cfg,
-        mix={stf_family: 1.0} if stf_family else None)
-
-    def build_source(m6, stf_, moment_scale=1.0):
+    # ---- Pass 2: synthesize each source, apply its own path/scattering -----
+    # nuisance effects, then linearly superpose. Site response is applied ONCE
+    # to the sum below (it's a station/geology property, not source-dependent).
+    def build_source(m6, stf_, moment_scale, src_time_, depth_):
         a, b, c, d, e, f = [v * moment_scale for v in m6]
-        return gf.MTSource(lat=cfg.lat0, lon=cfg.lon0, depth=depth,
+        return gf.MTSource(lat=cfg.lat0, lon=cfg.lon0, depth=depth_, time=src_time_,
                            mnn=a, mee=b, mdd=c, mne=d, mnd=e, med=f,
                            stf=stf_, stf_mode="post")
 
-    if ev_class == "HYBRID":
-        ratio = rng.uniform(*cfg.trigger_moment_ratio)
-        tdur = rng.uniform(*cfg.trigger_duration_s)
-        if rng.random() < 0.5:
-            trig_stf = gf.TriangularSTF(duration=tdur)
-            trig_name = "triangular"
+    traces = None
+    phases_all: Dict[str, List[dict]] = {sta: [] for sta in dist_by_sta}
+    t_stars, coda_g0s, coda_qcs, coda_gammas = [], [], [], []
+    for spec in src_specs:
+        ev_class_k = spec["class"]
+        if ev_class_k == "HYBRID":
+            ratio = rng.uniform(*cfg.trigger_moment_ratio)
+            tdur = rng.uniform(*cfg.trigger_duration_s)
+            if rng.random() < 0.5:
+                trig_stf = gf.TriangularSTF(duration=tdur)
+                trig_name = "triangular"
+            else:
+                trig_stf = gf.HalfSinusoidSTF(duration=tdur)
+                trig_name = "half_sinusoid"
+            src_trig = build_source(spec["mt"].m6(), trig_stf,
+                                    spec["amp_ratio"] * ratio,
+                                    spec["src_time"], spec["depth"])
+            src_res = build_source(spec["mt"].m6(), spec["stf"],
+                                   spec["amp_ratio"] * (1.0 - ratio),
+                                   spec["src_time"], spec["depth"])
+            tr_trig = engine.process(src_trig, targets).pyrocko_traces()
+            tr_res = engine.process(src_res, targets).pyrocko_traces()
+            traces_k = sum_traces(tr_trig, tr_res)
+            spec["stf_params"] = {
+                "stf": "hybrid", "trigger_stf": trig_name,
+                "trigger_duration": tdur, "trigger_ratio": ratio,
+                **{f"res_{kk}": v for kk, v in spec["stf_params"].items()}}
         else:
-            trig_stf = gf.HalfSinusoidSTF(duration=tdur)
-            trig_name = "half_sinusoid"
-        src_trig = build_source(mt.m6(), trig_stf, moment_scale=ratio)
-        src_res = build_source(mt.m6(), stf, moment_scale=(1.0 - ratio))
-        tr_trig = engine.process(src_trig, targets).pyrocko_traces()
-        tr_res = engine.process(src_res, targets).pyrocko_traces()
-        traces = sum_traces(tr_trig, tr_res)
-        stf_params = {"stf": "hybrid", "trigger_stf": trig_name,
-                      "trigger_duration": tdur, "trigger_ratio": ratio,
-                      **{f"res_{k}": v for k, v in stf_params.items()}}
-        source_ref = src_res
-    else:
-        source_ref = build_source(mt.m6(), stf)
-        traces = engine.process(source_ref, targets).pyrocko_traces()
+            source_ref = build_source(spec["mt"].m6(), spec["stf"],
+                                      spec["amp_ratio"], spec["src_time"],
+                                      spec["depth"])
+            traces_k = engine.process(source_ref, targets).pyrocko_traces()
 
-    # Q randomisation: co-randomise path attenuation as a nuisance parameter
-    if cfg.apply_q_randomization and traces:
-        t_star = rng.uniform(*cfg.t_star_range)
-        traces = apply_q_attenuation(traces, float(t_star), traces[0].deltat)
-    else:
-        t_star = float("nan")
+        # Q randomisation: co-randomise path attenuation as a nuisance
+        # parameter, independently per source (own path/depth).
+        if cfg.apply_q_randomization and traces_k:
+            t_star_k = rng.uniform(*cfg.t_star_range)
+            traces_k = apply_q_attenuation(traces_k, float(t_star_k),
+                                           traces_k[0].deltat)
+        else:
+            t_star_k = float("nan")
+        t_stars.append(t_star_k)
 
-    # Stochastic coda: causal, random-phase scattered energy after each
-    # station's own direct (P) arrival.
-    if cfg.apply_stochastic_coda and traces:
-        coda_g0 = rng.uniform(*cfg.coda_g0_range)
-        coda_qc = rng.uniform(*cfg.coda_qc_range)
-        coda_gamma = rng.uniform(*cfg.coda_gamma_range)
-        f_ref = (float(np.sqrt(max(cfg.bandpass[0], 0.1) * cfg.bandpass[1]))
-                 if cfg.bandpass is not None else 2.0)
-        tP_by_sta = {sta: vals["tP"] for sta, vals in sta_phase.items()}
-        traces = apply_stochastic_coda(traces, tP_by_sta, coda_g0, coda_qc,
-                                       coda_gamma, f_ref, rng)
-    else:
-        coda_g0 = coda_qc = coda_gamma = float("nan")
+        # Stochastic coda: causal, random-phase scattered energy after each
+        # station's own direct (P) arrival for THIS source.
+        if cfg.apply_stochastic_coda and traces_k:
+            coda_g0_k = rng.uniform(*cfg.coda_g0_range)
+            coda_qc_k = rng.uniform(*cfg.coda_qc_range)
+            coda_gamma_k = rng.uniform(*cfg.coda_gamma_range)
+            f_ref = (float(np.sqrt(max(cfg.bandpass[0], 0.1) * cfg.bandpass[1]))
+                     if cfg.bandpass is not None else 2.0)
+            tP_by_sta_k = {sta: v["tP"] for sta, v in spec["phase"].items()}
+            traces_k = apply_stochastic_coda(traces_k, tP_by_sta_k, coda_g0_k,
+                                             coda_qc_k, coda_gamma_k, f_ref, rng)
+        else:
+            coda_g0_k = coda_qc_k = coda_gamma_k = float("nan")
+        coda_g0s.append(coda_g0_k)
+        coda_qcs.append(coda_qc_k)
+        coda_gammas.append(coda_gamma_k)
+
+        traces = traces_k if traces is None else sum_traces(traces, traces_k)
+        for sta, ph in spec["phase"].items():
+            phases_all[sta].append(ph)
+
+    # Scalar catalog fields (t_star/coda) report the primary source's values;
+    # per-source values are implicit in phases_all's "src" index for anyone
+    # who needs them (not currently consumed downstream).
+    t_star, coda_g0, coda_qc, coda_gamma = (
+        t_stars[0], coda_g0s[0], coda_qcs[0], coda_gammas[0])
+    stf_params = src_specs[0]["stf_params"]
 
     # Per-station site response (flat gain + randomised resonance peaks).
     if cfg.apply_site_response and traces:
@@ -643,15 +734,24 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
     chan_codes = [".".join(tr.nslc_id) for tr in traces]
     dt = traces[0].deltat
 
+    # Dominant-source class: normally the primary (first) source's class,
+    # unless a secondary source drew a different class AND carries more
+    # scalar moment -- then the window is labelled by whichever source
+    # actually dominates the waveform, not by arrival order.
+    dominant = max(src_specs, key=lambda s: s["M0"] * s["amp_ratio"])
+    ev_class = dominant["class"]
+    primary = src_specs[0]
+
     label = {
         "event_id": event_id,
         "event_class": ev_class,
         "is_kinematic_resonance": ev_class in ("LF", "DLF", "HYBRID"),
-        "depth_m": float(depth),
-        "magnitude": float(mag),
-        "scalar_moment_Nm": float(M0),
-        "strike": float(strike), "dip": float(dip), "rake": float(rake),
-        "clvd_frac": float(f_clvd), "iso_frac": float(f_iso),
+        "depth_m": float(primary["depth"]),
+        "magnitude": float(primary["mag"]),
+        "scalar_moment_Nm": float(primary["M0"]),
+        "strike": float(primary["strike"]), "dip": float(primary["dip"]),
+        "rake": float(primary["rake"]),
+        "clvd_frac": float(primary["clvd"]), "iso_frac": float(primary["iso"]),
         "stf": stf_params,
         "snr_db": float(snr_db),
         "t_star_s": float(t_star),
@@ -667,8 +767,10 @@ def generate_event(gf, pmt, od, trace, engine, store, store_id,
         "t_start_rel_source_s": float(t_start),
         "onset_frac": float(onset_frac),
         "stations": sta_meta,
-        "phases_rel_source_s": sta_phase,
+        "phases_rel_source_s": phases_all,
         "channel_codes": chan_codes,
+        "n_sources": int(n_src),
+        "source_classes": [s["class"] for s in src_specs],
     }
     return data, chan_codes, sta_meta, dt, label
 

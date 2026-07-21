@@ -127,6 +127,64 @@ class POnsetHead(nn.Module):
         return {"node_onset": onset}
 
 
+@register("head", "pick_sequence")
+class PickSequenceHead(nn.Module):
+    """Time-resolved per-station onset detection (anchor-free), replacing the
+    scalar ``p_onset`` head's window-collapsed onset with a full sequence.
+
+    A scalar onset regressed via MSE has its optimum at the *mean* of however
+    many true onsets fall in the window — with overlapping events (see
+    ``synthesis.generate_event``'s multi-source windows) that mean sits
+    between the two arrivals, at a time nothing actually happened. Predicting
+    a sequence instead lets the multimodal case be represented explicitly.
+
+    Requires a CNN encoder that provides intermediate feature maps (``f``).
+    Silently produces all-None outputs if ``f`` is not available.
+
+    Input:  ``f`` (N, enc_feat_dim, T'), FiLM-modulated by ``h_node``
+            (post-message-passing) — the only channel through which
+            cross-station information reaches this otherwise per-station
+            time series; without it this head is a single-station picker.
+    Output:
+        pick_logit  (N, T') — onset logit per time bin
+        pick_offset (N, T') — sub-bin offset in [-0.5, 0.5]
+        pick_logvar (N, T') — log-variance of the offset (bin^2), clamped
+    """
+
+    def __init__(self, enc_out_dim: int, enc_feat_dim: int, hidden: int = 64,
+                 dilations: tuple = (1, 2, 4, 8, 16, 32), **kwargs):
+        super().__init__()
+        self._active = enc_feat_dim > 0
+        if not self._active:
+            return
+        self.inp = nn.Conv1d(enc_feat_dim, hidden, kernel_size=1)
+        self.film = nn.Linear(enc_out_dim, 2 * hidden)
+        self.blocks = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv1d(hidden, hidden, 3, padding=d, dilation=d),
+                nn.GroupNorm(8, hidden), nn.GELU(),
+                nn.Conv1d(hidden, hidden, 1),
+            ) for d in dilations
+        ])
+        self.out = nn.Conv1d(hidden, 3, kernel_size=1)
+
+    def forward(self, h_node: torch.Tensor, g_graph: torch.Tensor,
+                f: Optional[torch.Tensor], batch: dict) -> dict:
+        if not self._active or f is None:
+            return {"pick_logit": None, "pick_offset": None, "pick_logvar": None}
+        z = self.inp(f)                                      # (N, H, T')
+        gamma, beta = self.film(h_node).chunk(2, dim=-1)     # (N, H) each
+        z = z * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
+        for blk in self.blocks:
+            z = z + blk(z)
+        o = self.out(z)                                       # (N, 3, T')
+        return {
+            "pick_logit":  o[:, 0],
+            "pick_offset": 0.5 * torch.tanh(o[:, 1]),
+            "pick_logvar": o[:, 2].clamp(-8.0, 2.0),
+        }
+
+
 @register("head", "magnitude")
 class MagnitudeHead(nn.Module):
     """Per-graph magnitude estimation with heteroscedastic uncertainty.

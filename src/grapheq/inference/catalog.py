@@ -190,14 +190,25 @@ def compare_to_catalogs(detections_merged: List[Dict[str, Any]],
         print(f"[cmp] {name}: recall {recall:.3f} "
               f"({matched_cat}/{len(cat_times)})")
 
+    # Field names differ between the legacy window-clustering pipeline
+    # (p_event/class/stations) and the pick-stacking pipeline (n_stations/
+    # picks, no single graph-level p_event/class) -- .get(...) with fallbacks
+    # keeps this usable for both.
     sorted_det = sorted(detections_merged, key=lambda x: x["time"])
     new = [d for j, d in enumerate(sorted_det) if j not in matched_det_global]
     report["n_new_candidates"] = len(new)
+
+    def _n_stations(d):
+        return d.get("n_stations", len(d.get("stations", d.get("picks", {}))))
+
+    def _sort_key(d):
+        return -(d.get("p_event") if d.get("p_event") is not None else _n_stations(d))
+
     report["new_candidates"] = [
-        {"time": str(UTCDateTime(d["time"])), "p_event": d["p_event"],
-         "class": d["class"], "n_stations": len(d["stations"]),
+        {"time": str(UTCDateTime(d["time"])), "p_event": d.get("p_event"),
+         "class": d.get("class"), "n_stations": _n_stations(d),
          "magnitude": d.get("magnitude"),
          "magnitude_sigma": d.get("magnitude_sigma")}
-        for d in sorted(new, key=lambda x: -x["p_event"])[:500]]
+        for d in sorted(new, key=_sort_key)[:500]]
     print(f"[cmp] NEW candidates (no catalog match): {len(new)}")
     return report

@@ -15,7 +15,11 @@ CLASSES = ["NOISE", "VT", "LF", "DLF", "HYBRID"]
 CLASS_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
 
 # Bump when Graph fields change to invalidate the on-disk graph cache.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+
+# Max number of station picks kept per node (multi-event windows can have more
+# than one true onset per station; extras beyond this are dropped, earliest first).
+K_MAX_PICKS = 4
 
 
 def geodesic_dist_az(lat1: float, lon1: float, lat2: float, lon2: float):
@@ -49,6 +53,10 @@ class Graph:
     node_amp: torch.Tensor    # (N, 2) log10(sigma) and log10(dist_m + eps)
     mag: float                # event magnitude (NaN for NOISE)
     mag_valid: bool           # False for NOISE or missing label
+    # Multi-event picks: up to K_MAX_PICKS onsets per station, in encoder-output
+    # bin units (fractional), sorted earliest-first. NaN / False where unused.
+    node_picks: torch.Tensor = None       # (N, K_MAX_PICKS) float
+    node_pick_mask: torch.Tensor = None   # (N, K_MAX_PICKS) bool
     # Phase 1: STF identifiable summary  psi_STF
     stf_fc: float = float("nan")       # median-power frequency [Hz]
     stf_n: float = float("nan")        # high-frequency amplitude spectral slope

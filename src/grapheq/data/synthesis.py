@@ -53,7 +53,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from .stf import sample_stf
-from .noise import RealNoisePool, apply_noise_and_snr, active_signal_window
+from .noise import (RealNoisePool, apply_noise_and_snr, active_signal_window,
+                    colored_noise, write_sds_stream, write_minimal_inventory,
+                    SDS_CHANNEL_BAND)
 
 KM = 1.0e3
 
@@ -901,3 +903,212 @@ def generate_dataset(cfg: GenConfig, store_id: str, store_superdir: str,
                    "n_ok": n_ok}, fh, indent=2)
     print(f"[done] {n_ok}/{n_events} events -> {out_dir}")
     return n_ok
+
+
+# ---------------------------------------------------------------------------
+# Continuous synthetic test-set generation (AP I)
+# ---------------------------------------------------------------------------
+
+def generate_continuous_dataset(
+        cfg: GenConfig, store_id: str, store_superdir: str,
+        duration_s: float, n_events: int, out_dir: str,
+        start_time: str = "2020-01-01T00:00:00",
+        network: str = "XX", seed: int = 0, min_gap_s: float = 30.0,
+        taper_s: float = 1.0, download_store: bool = False,
+        download_site: str = "pyrocko", stf_family: Optional[str] = None,
+) -> int:
+    """Build a continuous multi-station synthetic test archive (AP I).
+
+    Unlike ``generate_dataset`` (independent per-event windows for training),
+    this places ``n_events`` onsets at scattered absolute times across one
+    continuous ``duration_s``-long recording on ONE shared station network,
+    and writes it as a real SDS archive + StationXML -- so
+    ``inference.detect_events`` (or ``scripts/detect.py``/``quickscan.py``
+    unchanged) can run its actual sliding-window scan against it exactly as it
+    would against real data, via ``obspy.clients.filesystem.sds.Client``
+    pointed at ``out_dir/sds``. A ground-truth ``catalog.jsonl`` (absolute
+    times) is written alongside for scoring detections against.
+
+    Run downstream with ``remove_response=False`` -- this synthetic archive
+    has no instrument response to remove.
+
+    min_gap_s
+        Minimum spacing between consecutive event onsets (Poisson-process
+        spacing with this floor) -- keeps a detector-separability test from
+        accidentally being impossible (onsets closer than the model's window
+        can represent) while still allowing genuinely close pairs above it.
+    taper_s
+        Cosine taper applied at each pasted event snippet's edges so it
+        blends into the background without a click; not a physical effect,
+        purely to avoid a spurious broadband edge artefact at the seam.
+    """
+    from pyrocko import gf, trace as pyrocko_trace
+    from pyrocko import moment_tensor as pmt
+    from pyrocko import orthodrome as od
+    from obspy import Stream, Trace, UTCDateTime
+
+    os.makedirs(out_dir, exist_ok=True)
+    sds_root = os.path.join(out_dir, "sds")
+    os.makedirs(sds_root, exist_ok=True)
+
+    superdirs = [store_superdir]
+    if download_store:
+        target_dir = os.path.join(store_superdir, store_id)
+        if not os.path.exists(target_dir):
+            os.makedirs(store_superdir, exist_ok=True)
+            print(f"[info] downloading GF store '{store_id}' from '{download_site}' ...")
+            gf.ws.download_gf_store(site=download_site, store_id=store_id,
+                                    quiet=False, path=store_superdir)
+
+    engine = gf.LocalEngine(store_superdirs=superdirs)
+    store = engine.get_store(store_id)
+
+    rng = np.random.default_rng(seed)
+    rw = _RNG(rng)
+
+    # One shared station network for the whole continuous archive -- every
+    # event must hit the same stations, unlike generate_dataset's per-event
+    # random layouts.
+    _, shared_sta_meta = make_targets(gf, od, rw, cfg, store_id)
+    station_overrides = [{"sta": m["sta"], "lat": m["lat"], "lon": m["lon"]}
+                         for m in shared_sta_meta]
+
+    # Onset times: Poisson-process spacing with a floor, clipped to leave
+    # room for the window length at both ends.
+    margin = cfg.window_s
+    onset_times: List[float] = []
+    t = margin
+    mean_gap = max((duration_s - 2 * margin) / max(n_events, 1), min_gap_s)
+    for _ in range(n_events):
+        t += min_gap_s + rng.exponential(max(mean_gap - min_gap_s, 1e-6))
+        if t > duration_s - margin:
+            break
+        onset_times.append(t)
+    if not onset_times:
+        raise SystemExit(
+            f"No room for any event: duration_s={duration_s} too short for "
+            f"window_s={cfg.window_s} (need at least ~{2*margin+min_gap_s:.0f}s).")
+
+    dt = None
+    buffers: Dict[Tuple[str, str], np.ndarray] = {}   # (sta, comp) -> samples
+    ground_truth = []
+
+    for i, t_onset in enumerate(onset_times):
+        eid = f"cont_{i:04d}"
+        try:
+            res = generate_event(gf, pmt, od, pyrocko_trace, engine, store,
+                                 store_id, cfg, rw, eid,
+                                 station_overrides=station_overrides,
+                                 stf_family=stf_family)
+        except Exception as exc:
+            print(f"[warn] event {eid} failed: {exc}")
+            continue
+        if res is None:
+            continue
+        data, chan_codes, sta_meta, ev_dt, label = res
+        if dt is None:
+            dt = ev_dt
+            n_total = int(round(duration_s / dt))
+            for m in shared_sta_meta:
+                for comp in "ZNE":
+                    buffers[(m["sta"], comp)] = colored_noise(
+                        n_total, dt, cfg.noise_color_exponent, rng,
+                        bandpass=cfg.bandpass)
+        elif abs(ev_dt - dt) > 1e-9:
+            print(f"[warn] event {eid}: dt mismatch ({ev_dt} != {dt}), skipped")
+            continue
+
+        t_start = label["t_start_rel_source_s"]
+        onset_frac = label["onset_frac"]
+        first_p_local = t_start + onset_frac * cfg.window_s
+        paste_start = t_onset - onset_frac * cfg.window_s   # absolute seconds
+
+        n_taper = max(int(round(taper_s / dt)), 1)
+        for row, code in zip(data, chan_codes):
+            _, sta, _, comp = code.split(".")
+            key = (sta, comp)
+            if key not in buffers:
+                continue
+            buf = buffers[key]
+            i0 = int(round(paste_start / dt))
+            n = row.size
+            i1 = i0 + n
+            if i0 < 0 or i1 > buf.size:
+                continue   # event falls outside the buffer (margin should prevent this)
+            seg = row.copy()
+            n_ramp = min(n_taper, n // 2)
+            ramp = np.linspace(0.0, 1.0, n_ramp)
+            # Crossfade with the background noise already sitting in the
+            # buffer at the seams, instead of fading the pasted event down
+            # to zero. Fading to zero drops the trace from full-amplitude
+            # background to ~0 right at i0/i1 -- a sharp broadband
+            # discontinuity the network keys on more strongly than the
+            # event itself, which is what showed up as spurious detections
+            # at every "0 -> noise" transition. Reading buf[...] here must
+            # happen before it's overwritten below.
+            seg[:n_ramp] = buf[i0:i0 + n_ramp] * (1.0 - ramp) + seg[:n_ramp] * ramp
+            seg[-n_ramp:] = seg[-n_ramp:] * ramp[::-1] + buf[i1 - n_ramp:i1] * (1.0 - ramp[::-1])
+            buf[i0:i1] = seg
+
+        # Ground-truth picks, shifted from the event's own local time
+        # reference to the continuous archive's absolute time.
+        picks_abs: Dict[str, List[dict]] = {}
+        for sta, plist in label["phases_rel_source_s"].items():
+            entries = plist if isinstance(plist, list) else [plist]
+            picks_abs[sta] = [
+                {"tP": (t_onset + (p["tP"] - first_p_local)) if p.get("tP") is not None else None,
+                 "src": p.get("src", 0)}
+                for p in entries if p.get("tP") is not None
+            ]
+        ground_truth.append({
+            "event_id": eid,
+            "event_class": label["event_class"],
+            "time": float(t_onset),
+            "depth_m": label["depth_m"],
+            "magnitude": label["magnitude"],
+            "n_sources": label.get("n_sources", 1),
+            "source_classes": label.get("source_classes", [label["event_class"]]),
+            "picks": picks_abs,
+        })
+        print(f"[info] {i + 1}/{len(onset_times)} events placed "
+              f"(t={t_onset:.0f}s, class={label['event_class']})")
+
+    if dt is None:
+        raise SystemExit("No events generated successfully; nothing to write.")
+
+    t0_utc = UTCDateTime(start_time)
+    traces = []
+    for (sta, comp), samples in buffers.items():
+        tr = Trace(data=samples.astype(np.float32))
+        tr.stats.network = network
+        tr.stats.station = sta
+        tr.stats.location = ""
+        tr.stats.channel = f"{SDS_CHANNEL_BAND}{comp}"
+        tr.stats.sampling_rate = 1.0 / dt
+        tr.stats.starttime = t0_utc
+        traces.append(tr)
+
+    write_sds_stream(traces, sds_root, network, t0_utc)
+    write_minimal_inventory(shared_sta_meta, network, dt,
+                             os.path.join(out_dir, "inventory.xml"))
+
+    with open(os.path.join(out_dir, "catalog.jsonl"), "w") as fh:
+        for ev in ground_truth:
+            fh.write(json.dumps(ev) + "\n")
+
+    meta = {
+        "start": float(t0_utc), "start_time": str(t0_utc),
+        "end": float(t0_utc) + duration_s, "duration_s": duration_s,
+        "network": network, "dt_s": dt, "target_sps": 1.0 / dt,
+        "bandpass": list(cfg.bandpass) if cfg.bandpass is not None else [0.2, 20.0],
+        "n_events_requested": n_events,
+        "n_events_placed": len(ground_truth), "sds_root": sds_root,
+        "inventory": os.path.join(out_dir, "inventory.xml"),
+        "stations": shared_sta_meta,
+    }
+    with open(os.path.join(out_dir, "meta.json"), "w") as fh:
+        json.dump(meta, fh, indent=2)
+
+    print(f"[done] {len(ground_truth)}/{n_events} events over {duration_s:.0f}s "
+          f"-> {out_dir} (sds={sds_root})")
+    return len(ground_truth)

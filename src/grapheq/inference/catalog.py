@@ -23,6 +23,69 @@ TIME_COL_CANDIDATES = ["time", "origin_time", "datetime", "t0", "starttime",
                        "otime", "Time", "OriginTime"]
 
 
+# ---------------------------------------------------------------------------
+# Dense-span curation (AP J) -- pick real-data test windows worth scanning
+# ---------------------------------------------------------------------------
+
+def find_dense_spans(catalog_times: List[float], span_s: float,
+                     top_n: int = 5, min_count: int = 1
+                     ) -> List[Dict[str, Any]]:
+    """Find the ``top_n`` non-overlapping ``span_s``-long windows containing
+    the most catalog events -- a fast way to pick real-data test spans that
+    are actually worth scanning, instead of an arbitrary (likely quiet)
+    interval, for a model evaluation notebook/spot-check.
+
+    The densest window covering any given event always starts exactly at
+    that event's time (sliding it earlier only risks losing events off the
+    right edge), so candidates only need to be evaluated with the window
+    anchored at each event -- a sliding two-pointer scan over the sorted
+    times, O(n log n) total.
+
+    Args:
+        catalog_times: pooled event times from one or more catalogs (seconds,
+            POSIX or any consistent epoch -- e.g. concatenate several
+            ``load_catalog(...)[1]`` lists for a combined density score).
+        span_s: window length in seconds.
+        top_n: number of non-overlapping windows to return.
+        min_count: skip candidate windows with fewer events than this.
+
+    Returns:
+        List of ``{"start": float, "end": float, "n_events": int,
+        "event_times": [float, ...]}``, sorted by ``n_events`` descending.
+        No two returned windows are closer than ``span_s`` apart.
+    """
+    times = sorted(catalog_times)
+    n = len(times)
+    if n == 0:
+        return []
+
+    candidates: List[Tuple[float, int]] = []
+    j = 0
+    for i in range(n):
+        t0 = times[i]
+        if j < i:
+            j = i
+        while j < n and times[j] < t0 + span_s:
+            j += 1
+        count = j - i
+        if count >= min_count:
+            candidates.append((t0, count))
+    candidates.sort(key=lambda c: -c[1])
+
+    selected: List[Dict[str, Any]] = []
+    for t0, _count in candidates:
+        if any(abs(t0 - s["start"]) < span_s for s in selected):
+            continue
+        end = t0 + span_s
+        event_times = [t for t in times if t0 <= t < end]
+        selected.append({"start": float(t0), "end": float(end),
+                         "n_events": len(event_times),
+                         "event_times": event_times})
+        if len(selected) >= top_n:
+            break
+    return selected
+
+
 def parse_time(s: str) -> float:
     """Parse a timestamp string into a POSIX float (UTC).
 

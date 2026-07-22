@@ -99,6 +99,72 @@ def colored_noise(n: int, dt: float, exponent: float, rng,
 
 
 # ---------------------------------------------------------------------------
+# SDS archive writing (counterpart to extract_noise's SDS reading below) --
+# shared by synthesis.generate_continuous_dataset (AP I) and
+# inference.catalog's real-data-span caching (AP J), so both write archives
+# in a format scripts/detect.py's SDS Client can read back unchanged.
+# ---------------------------------------------------------------------------
+
+SDS_CHANNEL_BAND = "HH"  # -> HHZ/HHN/HHE; matches channel_priority below
+
+
+def write_sds_stream(traces, sds_root: str, network: str, start_time) -> None:
+    """Write a list of obspy Traces into an SDS archive, splitting at UTC day
+    boundaries (the SDS/miniSEED convention is one file per station/channel/day).
+
+    ``traces`` must already have ``.stats.starttime`` set to the correct
+    absolute time. ``start_time``/``network`` are accepted for signature
+    symmetry with ``write_minimal_inventory`` but are read off each trace's
+    own stats, not used directly here.
+    """
+    from obspy import UTCDateTime
+
+    for tr in traces:
+        t0 = tr.stats.starttime
+        t1 = tr.stats.endtime
+        day0 = UTCDateTime(t0.year, t0.month, t0.day)
+        day = day0
+        while day <= t1:
+            day_end = day + 86400.0
+            seg = tr.slice(max(t0, day), min(t1, day_end), nearest_sample=False)
+            if seg.stats.npts == 0:
+                day = day_end
+                continue
+            net, sta, loc, cha = (tr.stats.network, tr.stats.station,
+                                  tr.stats.location, tr.stats.channel)
+            year = day.year
+            doy = day.julday
+            dir_path = os.path.join(sds_root, str(year), net, sta, f"{cha}.D")
+            os.makedirs(dir_path, exist_ok=True)
+            fname = f"{net}.{sta}.{loc}.{cha}.D.{year}.{doy:03d}"
+            seg.write(os.path.join(dir_path, fname), format="MSEED")
+            day = day_end
+
+
+def write_minimal_inventory(sta_meta: List[dict], network: str,
+                            dt: float, out_path: str) -> None:
+    """Write a minimal StationXML with no response stage -- synthetic data is
+    already in the target physical unit, so downstream inference must be run
+    with ``remove_response=False``."""
+    from obspy.core.inventory import Inventory, Network, Station, Channel
+
+    orientation = {"Z": (0.0, -90.0), "N": (0.0, 0.0), "E": (90.0, 0.0)}
+    stations = []
+    for m in sta_meta:
+        channels = []
+        for comp, (az, dip) in orientation.items():
+            channels.append(Channel(
+                code=f"{SDS_CHANNEL_BAND}{comp}", location_code="",
+                latitude=m["lat"], longitude=m["lon"], elevation=0.0, depth=0.0,
+                azimuth=az, dip=dip, sample_rate=1.0 / dt))
+        stations.append(Station(
+            code=m["sta"], latitude=m["lat"], longitude=m["lon"], elevation=0.0,
+            channels=channels))
+    inv = Inventory(networks=[Network(code=network, stations=stations)])
+    inv.write(out_path, format="STATIONXML")
+
+
+# ---------------------------------------------------------------------------
 # Real station geometry pool (shared by event synthesis and NOISE graphs)
 # ---------------------------------------------------------------------------
 

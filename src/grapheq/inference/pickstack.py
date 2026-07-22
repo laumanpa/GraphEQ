@@ -67,7 +67,8 @@ def scan_and_stack(client, inv, stations: Dict[str, dict],
                    output_unit: str = "VEL", remove_response: bool = True,
                    zerophase: bool = False,
                    b_lo_frac: float = 0.10, b_hi_frac: float = 0.80,
-                   ) -> Tuple[Dict[str, list], float, Dict[str, Tuple[float, float]]]:
+                   return_raw_p_event: bool = False,
+                   ):
     """Sliding-window scan that accumulates per-station pick_sequence bins
     instead of clustering window-level detections.
 
@@ -79,6 +80,14 @@ def scan_and_stack(client, inv, stations: Dict[str, dict],
     extrapolated and unreliable -- keeping them is exactly what produces wide,
     biased detection peaks in the legacy fixed-window-clustering pipeline.
 
+    A window that fails the ``threshold`` gate leaves NO trace anywhere --
+    ``station_bins``/the later stacked "p" trace just has nothing at that
+    time, indistinguishable from "never scanned". ``return_raw_p_event``
+    recovers exactly that: the graph-level ``p_event`` of *every* scanned
+    window, gated or not, for diagnosing whether a missed event was scored
+    near-zero (a real miss) or just under threshold (a calibration/threshold
+    choice) -- see ``inference.detect_events``'s same-named parameter.
+
     Returns
     -------
     station_bins
@@ -88,6 +97,9 @@ def scan_and_stack(client, inv, stations: Dict[str, dict],
         Bin duration in seconds (``T_PRIME_STRIDE`` encoder-output bins).
     coords
         ``{sta: (lat, lon)}`` for every station seen (input to association).
+    raw_p_event
+        Only when ``return_raw_p_event=True``: ``[(t_center, p_event), ...]``
+        for every scanned window regardless of threshold, sorted by time.
     """
     from obspy import UTCDateTime
 
@@ -101,6 +113,7 @@ def scan_and_stack(client, inv, stations: Dict[str, dict],
 
     station_bins: Dict[str, list] = {}
     coords_seen: Dict[str, Tuple[float, float]] = {}
+    raw_p_event: List[Tuple[float, float]] = []
 
     t_day = float(UTCDateTime(start))
     t_end = float(UTCDateTime(end))
@@ -128,6 +141,8 @@ def scan_and_stack(client, inv, stations: Dict[str, dict],
                 node_off = 0
                 for k, (w0, stas) in enumerate(batch_meta):
                     n_nodes = batch_graphs[k].x.size(0)
+                    if return_raw_p_event:
+                        raw_p_event.append((float(w0) + L / 2.0, float(p_event[k])))
                     if p_event[k] >= threshold:
                         sl = slice(node_off, node_off + n_nodes)
                         lg, of, lv = logit[sl], offset[sl], logvar[sl]
@@ -183,6 +198,9 @@ def scan_and_stack(client, inv, stations: Dict[str, dict],
               "contributions cumulative")
         t_day += day
 
+    if return_raw_p_event:
+        raw_p_event.sort(key=lambda x: x[0])
+        return station_bins, dt_bin, coords_seen, raw_p_event
     return station_bins, dt_bin, coords_seen
 
 
@@ -411,7 +429,8 @@ def detect_events(client, inv, stations: Dict[str, dict], model,
                   min_stations: int = 3,
                   classify_physics: bool = False, onset_frac: float = 0.30,
                   n_mdn_samples: int = 4000,
-                  ) -> Tuple[List[dict], Dict[str, Dict[str, np.ndarray]]]:
+                  return_raw_p_event: bool = False,
+                  ):
     """Full G1-G4 pipeline: scan+stack -> extract -> associate.
 
     sigma_scale
@@ -429,20 +448,32 @@ def detect_events(client, inv, stations: Dict[str, dict], model,
         source parameters) is preferred over the ``classify`` head's
         ``class_probs`` for typing.
 
+    return_raw_p_event
+        If True, also return the graph-level ``p_event`` of every scanned
+        window (gated or not) -- see ``scan_and_stack``'s same-named
+        parameter. Off by default: purely additive, kept opt-in so existing
+        ``events, stacked = detect_events(...)`` call sites (scripts/detect.py,
+        scripts/quickscan.py) don't need to change.
+
     Returns ``(events, stacked)`` -- ``events`` in the G4 output format
     (``{"time", "lat", "lon", "depth_km", "picks": {...}, "n_stations"}``,
     plus the ``classify_physics`` keys above when requested), ``stacked``
     the per-station stacked traces (debug artefact -- save as ``.npz`` if
-    wanted).
+    wanted). ``(events, stacked, raw_p_event)`` when ``return_raw_p_event=True``.
     """
     from obspy import UTCDateTime
 
-    station_bins, dt_bin, coords = scan_and_stack(
+    _scan_result = scan_and_stack(
         client, inv, stations, model, T, target_sps, bandpass,
         start, end, step_s, threshold, batch_windows, device,
         edge_features, node_normalizer, knn_k=knn_k,
         output_unit=output_unit, remove_response=remove_response,
-        zerophase=zerophase, b_lo_frac=b_lo_frac, b_hi_frac=b_hi_frac)
+        zerophase=zerophase, b_lo_frac=b_lo_frac, b_hi_frac=b_hi_frac,
+        return_raw_p_event=return_raw_p_event)
+    if return_raw_p_event:
+        station_bins, dt_bin, coords, raw_p_event = _scan_result
+    else:
+        station_bins, dt_bin, coords = _scan_result
 
     t0, t1 = float(UTCDateTime(start)), float(UTCDateTime(end))
     stacked = stack_station_traces(station_bins, dt_bin, t0, t1)
@@ -460,4 +491,6 @@ def detect_events(client, inv, stations: Dict[str, dict], model,
                 remove_response=remove_response, zerophase=zerophase,
                 onset_frac=onset_frac, n_mdn_samples=n_mdn_samples))
 
+    if return_raw_p_event:
+        return events, stacked, raw_p_event
     return events, stacked
